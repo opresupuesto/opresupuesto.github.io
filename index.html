@@ -619,6 +619,24 @@ def seleccionar_combo_siaf(
             raise RuntimeError(f"No se encontró el combo visible '{selector}' para '{targets[0]}'.")
         return False
 
+    current_state = loc.evaluate(
+        """el => {
+            const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+            return {
+                value: String(el.value || '').trim(),
+                text: opt ? String(opt.textContent || '').replace(/\\\\s+/g, ' ').trim() : ''
+            };
+        }"""
+    )
+
+    if loc.is_disabled():
+        actual_desc = current_state.get("text") or current_state.get("value") or "(vacío)"
+        print(
+            f"  [INFO] Combo '{selector}' está deshabilitado (valor actual: '{actual_desc}'); "
+            f"se omite selección de '{targets[0]}'."
+        )
+        return True
+
     chosen_value = loc.evaluate(
         """(el, targets) => {
             const opts = Array.from(el.options || []).map(o => ({
@@ -691,6 +709,13 @@ def seleccionar_combo_siaf(
                 f"No se encontró ninguna opción coincidente con {targets} en el combo '{selector}'."
             )
         return False
+
+    if str(chosen_value).strip() == str(current_state.get("value") or "").strip():
+        actual_desc = current_state.get("text") or current_state.get("value") or str(chosen_value)
+        print(
+            f"  [INFO] Combo '{selector}' ya coincide con '{actual_desc}'; se omite select_option()."
+        )
+        return True
 
     loc.select_option(value=str(chosen_value))
     try:
@@ -891,12 +916,67 @@ def click_icono_accion_en_fila(
 
 
 def asegurar_modulo_pliego(page: Page, selectores: Dict[str, Any]) -> None:
-    """Verifica que el rol activo en SIAF Web sea 'Presupuestal Pliego'."""
+    """
+    Verifica que en #rol esté seleccionado 'Presupuestal Pliego' y espera a que
+    cargue el menú izquierdo del acordeón antes de navegar a cualquier etapa.
+    """
     mod_cfg = selectores.get("modulo", {})
     sel_rol = mod_cfg.get("select_rol", "#rol")
     rol_obj = mod_cfg.get("rol_objetivo", "Presupuestal Pliego")
+    acord_reg = mod_cfg.get("acordeon_registro", "#ui-accordion-accordion-header-0")
+
+    if page.locator(sel_rol).count() == 0:
+        url_base = str(selectores.get("url_base") or "").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+
     if page.locator(sel_rol).count() > 0:
-        seleccionar_combo_siaf(page, sel_rol, rol_obj, timeout_ms=4000, obligatorio=False)
+        seleccionar_combo_siaf(page, sel_rol, rol_obj, timeout_ms=6000, obligatorio=False)
+
+    # Esperar a que cargue el menú izquierdo del acordeón
+    try:
+        page.locator(acord_reg).first.wait_for(state="visible", timeout=10000)
+    except Exception:
+        pass
+    esperar_ajax_y_grid(page, timeout_ms=8000)
+
+
+def navegar_por_menu_izquierdo(
+    page: Page,
+    etapa_cfg: Dict[str, Any],
+    selectores: Dict[str, Any],
+) -> bool:
+    """
+    Navega a la pantalla usando el menú izquierdo (acordeón Registro -> link_menu).
+    Retorna True si pudo hacer clic en el enlace del menú.
+    """
+    asegurar_modulo_pliego(page, selectores)
+    acord = selectores.get("modulo", {}).get("acordeon_registro", "#ui-accordion-accordion-header-0")
+    link_menu = str(etapa_cfg.get("link_menu") or "").strip()
+    if not link_menu:
+        return False
+
+    link_loc = page.locator(link_menu).first
+    try:
+        if not link_loc.is_visible():
+            acord_loc = page.locator(acord).first
+            if acord_loc.count() > 0:
+                acord_loc.scroll_into_view_if_needed(timeout=3000)
+                acord_loc.click(timeout=6000)
+                page.wait_for_timeout(400)
+        link_loc.wait_for(state="visible", timeout=8000)
+        link_loc.scroll_into_view_if_needed(timeout=3000)
+        link_loc.click(timeout=10000)
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        esperar_ajax_y_grid(page, timeout_ms=12000)
+        return True
+    except Exception as exc:
+        print(f"  [AVISO] No se pudo navegar por menú izquierdo ('{link_menu}'): {exc}")
+        return False
 
 
 def abrir_pantalla_siaf(
@@ -904,23 +984,106 @@ def abrir_pantalla_siaf(
     etapa_cfg: Dict[str, Any],
     selectores: Dict[str, Any],
 ) -> None:
-    """Abre la pantalla vía url_directa calibrada y valida el rol si el combo está presente."""
+    """
+    Asegura primero el módulo 'Presupuestal Pliego' en #rol (con menú izquierdo cargado)
+    y luego abre la pantalla vía url_directa calibrada o menú izquierdo.
+    """
+    asegurar_modulo_pliego(page, selectores)
+
     url_directa = str(etapa_cfg.get("url_directa") or "").strip()
     if url_directa:
         page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
         esperar_ajax_y_grid(page, timeout_ms=10000)
-        asegurar_modulo_pliego(page, selectores)
+        # Revalidar #rol si el combo está presente en la pantalla destino
+        mod_cfg = selectores.get("modulo", {})
+        sel_rol = mod_cfg.get("select_rol", "#rol")
+        if page.locator(sel_rol).count() > 0:
+            asegurar_modulo_pliego(page, selectores)
         return
 
-    # Respaldo mediante acordeón de Registro
-    acord = selectores.get("modulo", {}).get("acordeon_registro", "#ui-accordion-accordion-header-0")
-    link_menu = etapa_cfg.get("link_menu", "")
-    if page.locator(acord).count() > 0:
-        page.locator(acord).first.click(timeout=5000)
-        page.wait_for_timeout(300)
-    if link_menu:
-        page.locator(link_menu).first.click(timeout=8000)
-        esperar_ajax_y_grid(page, timeout_ms=10000)
+    navegar_por_menu_izquierdo(page, etapa_cfg, selectores)
+
+
+def asegurar_btn_nuevo_habilitado(
+    page: Page,
+    etapa_cfg: Dict[str, Any],
+    selectores: Dict[str, Any],
+    anio: str,
+    entidad: str,
+    nombre_etapa: str,
+) -> Locator:
+    """
+    Verifica si #btnNuevo está habilitado en notaModificacionUE / priorizacionPCA.
+    Si aparece deshabilitado (is_disabled()), intenta habilitarlo pulsando #btnBuscar
+    o navegando mediante el menú izquierdo (acordeón Registro -> link_menu) y esperando
+    a que #btnNuevo quede habilitado antes de devolverlo.
+    """
+    btn_nuevo_sel = etapa_cfg["btn_nuevo"]
+    btn_buscar_sel = etapa_cfg.get("btn_buscar", "#btnBuscar")
+    grid_sel = etapa_cfg.get("grid_notas")
+
+    def _esperar_habilitado(timeout_ms: int = 5000) -> bool:
+        try:
+            page.wait_for_function(
+                "(sel) => { const b = document.querySelector(sel); return Boolean(b && !b.disabled); }",
+                arg=btn_nuevo_sel,
+                timeout=timeout_ms,
+            )
+            return True
+        except Exception:
+            return False
+
+    btn_nuevo = page.locator(btn_nuevo_sel).first
+    btn_nuevo.wait_for(state="visible", timeout=10000)
+
+    if not btn_nuevo.is_disabled():
+        return btn_nuevo
+
+    print(f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' aparece deshabilitado; intentando habilitar vía #btnBuscar...")
+    if btn_buscar_sel and page.locator(btn_buscar_sel).count() > 0:
+        try:
+            btn_buscar = page.locator(btn_buscar_sel).first
+            if not btn_buscar.is_disabled():
+                btn_buscar.click(timeout=10000)
+                esperar_ajax_y_grid(page, grid_sel, timeout_ms=12000)
+                if _esperar_habilitado(timeout_ms=4000):
+                    print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' quedó habilitado tras #btnBuscar.")
+                    return page.locator(btn_nuevo_sel).first
+        except Exception:
+            pass
+
+    print(
+        f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' sigue deshabilitado; "
+        "navegando desde el menú izquierdo (acordeón Registro -> enlace correspondiente)..."
+    )
+    if navegar_por_menu_izquierdo(page, etapa_cfg, selectores):
+        if etapa_cfg.get("anio"):
+            seleccionar_combo_siaf(page, etapa_cfg["anio"], anio, obligatorio=False)
+        if etapa_cfg.get("entidad"):
+            seleccionar_combo_siaf(page, etapa_cfg["entidad"], entidad, obligatorio=False)
+        btn_nuevo = page.locator(btn_nuevo_sel).first
+        btn_nuevo.wait_for(state="visible", timeout=10000)
+        if not btn_nuevo.is_disabled():
+            print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' habilitado tras navegar por menú izquierdo.")
+            return btn_nuevo
+
+        if btn_buscar_sel and page.locator(btn_buscar_sel).count() > 0:
+            try:
+                btn_buscar = page.locator(btn_buscar_sel).first
+                if not btn_buscar.is_disabled():
+                    btn_buscar.click(timeout=10000)
+                    esperar_ajax_y_grid(page, grid_sel, timeout_ms=12000)
+            except Exception:
+                pass
+
+    if _esperar_habilitado(timeout_ms=8000):
+        print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' habilitado correctamente.")
+        return page.locator(btn_nuevo_sel).first
+
+    raise RuntimeError(
+        f"[{nombre_etapa}] El botón '{btn_nuevo_sel}' continúa deshabilitado tras #btnBuscar y "
+        "navegación por menú izquierdo. Verifique el rol 'Presupuestal Pliego' y permisos en SIAF."
+    )
 
 
 # ============================================================================
@@ -1244,7 +1407,10 @@ def ejecutar_etapa2_nota_modificacion(
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
 
-    page.locator(cfg["btn_nuevo"]).first.click(timeout=10000)
+    btn_nuevo = asegurar_btn_nuevo_habilitado(
+        page, cfg, selectores, anio=anio, entidad=entidad, nombre_etapa="Etapa 2"
+    )
+    btn_nuevo.click(timeout=10000)
     esperar_ajax_y_grid(page, timeout_ms=10000)
 
     # Completar cabecera del modal
@@ -1567,7 +1733,10 @@ def ejecutar_etapa4_priorizacion_pca(
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
 
-    page.locator(cfg["btn_nuevo"]).first.click(timeout=10000)
+    btn_nuevo = asegurar_btn_nuevo_habilitado(
+        page, cfg, selectores, anio=anio, entidad=entidad, nombre_etapa="Etapa 4"
+    )
+    btn_nuevo.click(timeout=10000)
     esperar_ajax_y_grid(page, cfg["modal_grid_referencia"], timeout_ms=15000)
 
     # Ubicar fila en #gridInformacionReferencia correspondiente al Rubro y Genérica
