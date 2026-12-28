@@ -324,6 +324,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
 
 try:
     import requests
@@ -942,66 +943,130 @@ def asegurar_modulo_pliego(page: Page, selectores: Dict[str, Any]) -> None:
     esperar_ajax_y_grid(page, timeout_ms=8000)
 
 
-def navegar_por_menu_izquierdo(
+SIAF_ORIGIN = "https://apps4.mineco.gob.pe"
+
+
+def _extraer_texto_link_menu(etapa_cfg: Dict[str, Any]) -> str:
+    """Extrae el texto plano de un selector como a:text-is('Priorizacion')."""
+    raw = str(etapa_cfg.get("link_menu") or "").strip()
+    m = re.search(r"""['"]([^'"]+)['"]""", raw)
+    return m.group(1) if m else raw
+
+
+def navegar_por_menu_siaf(
     page: Page,
-    etapa_cfg: Dict[str, Any],
-    selectores: Dict[str, Any],
-) -> bool:
-    """
-    Navega a la pantalla usando el menú izquierdo (acordeón Registro -> link_menu).
-    Retorna True si pudo hacer clic en el enlace del menú.
-    """
-    asegurar_modulo_pliego(page, selectores)
-    acord = selectores.get("modulo", {}).get("acordeon_registro", "#ui-accordion-accordion-header-0")
-    link_menu = str(etapa_cfg.get("link_menu") or "").strip()
-    if not link_menu:
-        return False
-
-    link_loc = page.locator(link_menu).first
-    try:
-        if not link_loc.is_visible():
-            acord_loc = page.locator(acord).first
-            if acord_loc.count() > 0:
-                acord_loc.scroll_into_view_if_needed(timeout=3000)
-                acord_loc.click(timeout=6000)
-                page.wait_for_timeout(400)
-        link_loc.wait_for(state="visible", timeout=8000)
-        link_loc.scroll_into_view_if_needed(timeout=3000)
-        link_loc.click(timeout=10000)
-        try:
-            page.wait_for_load_state("domcontentloaded", timeout=15000)
-        except Exception:
-            pass
-        esperar_ajax_y_grid(page, timeout_ms=12000)
-        return True
-    except Exception as exc:
-        print(f"  [AVISO] No se pudo navegar por menú izquierdo ('{link_menu}'): {exc}")
-        return False
-
-
-def abrir_pantalla_siaf(
-    page: Page,
-    etapa_cfg: Dict[str, Any],
-    selectores: Dict[str, Any],
+    texto_enlace: str,
+    url_fallback: str,
+    selectores: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
-    Asegura primero el módulo 'Presupuestal Pliego' en #rol (con menú izquierdo cargado)
-    y luego abre la pantalla vía url_directa calibrada o menú izquierdo.
+    Navega a una pantalla de SIAF pasando siempre por el enlace del menú izquierdo
+    (/siafadmapp/direccionarPagina?opcion=...) para evitar que SIAF bloquee #btnNuevo:
+      1) Asegura #rol='Presupuestal Pliego' y menú izquierdo cargado.
+      2) Busca a:text-is('{texto_enlace}') en el DOM (aunque esté oculto) y lee su href.
+      3) Si está oculto, expande #ui-accordion-accordion-header-0 (si no tiene
+         ui-state-active) y expande contenedores/submenús padre para intentar clic normal.
+      4) Si sigue oculto por submenú anidado, navega con page.goto(urljoin(SIAF_ORIGIN, href))
+         usando el href de direccionarPagina?opcion=... extraído del enlace y espera a
+         que cargue la pantalla y #btnNuevo quede habilitado.
+      5) Solo usa url_fallback si el enlace no existiera en el DOM.
     """
-    asegurar_modulo_pliego(page, selectores)
+    sel_cfg = selectores or {}
+    asegurar_modulo_pliego(page, sel_cfg)
 
-    url_directa = str(etapa_cfg.get("url_directa") or "").strip()
-    if url_directa:
-        page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
-        esperar_ajax_y_grid(page, timeout_ms=10000)
-        # Revalidar #rol si el combo está presente en la pantalla destino
-        mod_cfg = selectores.get("modulo", {})
-        sel_rol = mod_cfg.get("select_rol", "#rol")
-        if page.locator(sel_rol).count() > 0:
-            asegurar_modulo_pliego(page, selectores)
+    acord_sel = sel_cfg.get("modulo", {}).get(
+        "acordeon_registro", "#ui-accordion-accordion-header-0"
+    )
+    link_selector = f"a:text-is('{texto_enlace}')"
+    link_loc = page.locator(link_selector).first
+
+    if link_loc.count() == 0:
+        # Si estamos en una pantalla sin el menú lateral cargado, ir a url_base y reintentar
+        url_base = str(sel_cfg.get("url_base") or f"{SIAF_ORIGIN}/siafadmapp/privado/menu").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+            asegurar_modulo_pliego(page, sel_cfg)
+            link_loc = page.locator(link_selector).first
+
+    if link_loc.count() > 0:
+        href = str(link_loc.get_attribute("href") or "").strip()
+
+        if not link_loc.is_visible():
+            # 1) Expandir acordeón Registro si no tiene la clase ui-state-active
+            acord_loc = page.locator(acord_sel).first
+            if acord_loc.count() > 0:
+                try:
+                    acord_cls = str(acord_loc.get_attribute("class") or "")
+                    if "ui-state-active" not in acord_cls.split():
+                        acord_loc.scroll_into_view_if_needed(timeout=3000)
+                        acord_loc.click(timeout=6000)
+                        page.wait_for_timeout(350)
+                except Exception:
+                    pass
+
+            # 2) Intentar expandir el contenedor/submenú padre del enlace
+            if not link_loc.is_visible():
+                try:
+                    link_loc.evaluate(
+                        """el => {
+                            let cur = el.parentElement;
+                            while (cur && cur !== document.body) {
+                                if (cur.tagName === 'LI') {
+                                    const toggle = cur.querySelector(':scope > a, :scope > span, :scope > div.hitarea');
+                                    if (toggle && toggle !== el) {
+                                        toggle.click();
+                                    }
+                                }
+                                cur = cur.parentElement;
+                            }
+                        }"""
+                    )
+                    page.wait_for_timeout(350)
+                except Exception:
+                    pass
+
+        if link_loc.is_visible():
+            print(f"  [Nav] Ingresando por menú izquierdo: '{texto_enlace}' ({href or 'clic directo'})")
+            link_loc.scroll_into_view_if_needed(timeout=3000)
+            link_loc.click(timeout=10000)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+        elif href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+            destino = urljoin(SIAF_ORIGIN, href)
+            print(
+                f"  [Nav] Enlace '{texto_enlace}' en submenú anidado; navegando vía direccionarPagina: {destino}"
+            )
+            page.goto(destino, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+        elif url_fallback:
+            print(
+                f"  [AVISO][Nav] Enlace '{texto_enlace}' oculto sin href navegable; usando url_fallback: {url_fallback}"
+            )
+            page.goto(url_fallback, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+
+        # Esperar a que #btnNuevo quede habilitado si la pantalla destino lo tiene
+        try:
+            if page.locator("#btnNuevo").count() > 0:
+                page.wait_for_function(
+                    "() => { const b = document.querySelector('#btnNuevo'); return Boolean(b && !b.disabled); }",
+                    timeout=8000,
+                )
+        except Exception:
+            pass
         return
 
-    navegar_por_menu_izquierdo(page, etapa_cfg, selectores)
+    # Solo usar url_fallback si el enlace no existiera en el DOM
+    if url_fallback:
+        print(
+            f"  [AVISO][Nav] Enlace '{texto_enlace}' no existe en el DOM; usando url_fallback: {url_fallback}"
+        )
+        page.goto(url_fallback, wait_until="domcontentloaded", timeout=30000)
+        esperar_ajax_y_grid(page, timeout_ms=12000)
 
 
 def asegurar_btn_nuevo_habilitado(
@@ -1015,7 +1080,7 @@ def asegurar_btn_nuevo_habilitado(
     """
     Verifica si #btnNuevo está habilitado en notaModificacionUE / priorizacionPCA.
     Si aparece deshabilitado (is_disabled()), intenta habilitarlo pulsando #btnBuscar
-    o navegando mediante el menú izquierdo (acordeón Registro -> link_menu) y esperando
+    o re-navegando vía navegar_por_menu_siaf (direccionarPagina?opcion=...) y esperando
     a que #btnNuevo quede habilitado antes de devolverlo.
     """
     btn_nuevo_sel = etapa_cfg["btn_nuevo"]
@@ -1052,11 +1117,18 @@ def asegurar_btn_nuevo_habilitado(
         except Exception:
             pass
 
-    print(
-        f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' sigue deshabilitado; "
-        "navegando desde el menú izquierdo (acordeón Registro -> enlace correspondiente)..."
-    )
-    if navegar_por_menu_izquierdo(page, etapa_cfg, selectores):
+    texto_link = _extraer_texto_link_menu(etapa_cfg)
+    if texto_link:
+        print(
+            f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' sigue deshabilitado; "
+            f"re-ingresando vía navegar_por_menu_siaf('{texto_link}')..."
+        )
+        navegar_por_menu_siaf(
+            page,
+            texto_link,
+            str(etapa_cfg.get("url_directa") or ""),
+            selectores=selectores,
+        )
         if etapa_cfg.get("anio"):
             seleccionar_combo_siaf(page, etapa_cfg["anio"], anio, obligatorio=False)
         if etapa_cfg.get("entidad"):
@@ -1137,7 +1209,7 @@ def ejecutar_etapa1_clasificadores(
         f"({sum(len(v) for v in por_meta.values())} partida(s) en {len(por_meta)} meta(s))..."
     )
 
-    abrir_pantalla_siaf(page, cfg, selectores)
+    navegar_por_menu_siaf(page, "Gastos", cfg.get("url_directa", ""), selectores=selectores)
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
     page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
@@ -1403,7 +1475,9 @@ def ejecutar_etapa2_nota_modificacion(
         f"Rubro {rubro_cod} ({len(detalle)} partidas)..."
     )
 
-    abrir_pantalla_siaf(page, cfg, selectores)
+    navegar_por_menu_siaf(
+        page, "Nota de Modificación Presupuestal", cfg.get("url_directa", ""), selectores=selectores
+    )
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
 
@@ -1615,7 +1689,12 @@ def ejecutar_etapa3_aprobacion(
         print(
             "  [DRY-RUN][Etapa 3] Validando acceso a aprobacionNota (sin N° Nota grabado en Etapa 2)."
         )
-        abrir_pantalla_siaf(page, cfg, selectores)
+        navegar_por_menu_siaf(
+            page,
+            "Aprobación de Notas de Modificación Presupuestal",
+            cfg.get("url_directa", ""),
+            selectores=selectores,
+        )
         seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
         seleccionar_combo_siaf(page, cfg["pliego"], pliego, obligatorio=False)
         seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
@@ -1628,7 +1707,12 @@ def ejecutar_etapa3_aprobacion(
         return {"dry_run": True, "aprobada": False}
 
     print(f"  [Etapa 3] Aprobando Nota N° {nro_nota_siaf} en aprobacionNota...")
-    abrir_pantalla_siaf(page, cfg, selectores)
+    navegar_por_menu_siaf(
+        page,
+        "Aprobación de Notas de Modificación Presupuestal",
+        cfg.get("url_directa", ""),
+        selectores=selectores,
+    )
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["pliego"], pliego, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
@@ -1729,7 +1813,7 @@ def ejecutar_etapa4_priorizacion_pca(
         f"  [Etapa 4] Abriendo priorizacionPCA | Rubro {rubro_cod} | Genérica {generica_cod}..."
     )
 
-    abrir_pantalla_siaf(page, cfg, selectores)
+    navegar_por_menu_siaf(page, "Priorizacion", cfg.get("url_directa", ""), selectores=selectores)
     seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
 
