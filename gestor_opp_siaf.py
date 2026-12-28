@@ -1,0 +1,2832 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+GESTOR OPP — APLICATIVO LOCAL SIAF (REGISTRO AUTOMÁTICO SIAF)
+=============================================================
+Flujo calibrado contra SIAF Operaciones en Línea
+(https://apps4.mineco.gob.pe/siafadmapp) usando selectores jQuery UI y jqGrid:
+  - Etapa 1 (Condicional): Clasificadores de Gasto (clasificadorGasto)
+      Solo se ejecuta si alguna partida tiene "requiere_etapa1": true,
+      si se pasa --forzar-etapa1, o como fallback automático desde Etapa 2.
+  - Etapa 2: Nota de Modificación Presupuestal Tipo 003 + Verificación
+      (notaModificacionUE -> Grabar -> Buscar -> Verificar -> capturar N° Nota).
+  - Etapa 3: Aprobación de Notas de Modificación Presupuestal (aprobacionNota).
+  - Etapa 4: Priorización de PCA + Aprobación PCA (priorizacionPCA).
+  - Sincronización de estado final y N° de Nota SIAF con Gestor OPP.
+  - Soporte de flags CLI: --dry-run, --forzar-etapa1, --calibrar, --lote.
+
+Seguridad:
+  - El login y el captcha del SIAF siempre los resuelve el analista.
+  - El sessionToken de Gestor OPP se solicita únicamente en memoria al
+    ejecutar el flujo y nunca se guarda en disco ni en archivos JSON.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin
+
+try:
+    import requests
+except ImportError:
+    requests = None  # type: ignore[assignment]
+
+try:
+    from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+except ImportError:
+    Locator = Any  # type: ignore[misc,assignment]
+    Page = Any  # type: ignore[misc,assignment]
+    PlaywrightTimeoutError = TimeoutError  # type: ignore[misc,assignment]
+    sync_playwright = None  # type: ignore[assignment]
+
+
+def _resolve_work_base_dir() -> Path:
+    """
+    Devuelve la carpeta base donde se crearán datos/ y logs/.
+    Bajo PyInstaller (--onefile), intenta usar la carpeta del .exe y, si no tiene
+    permisos de escritura (p. ej. Program Files), hace fallback automático a
+    %LOCALAPPDATA%\\Gestor_OPP\\.
+    """
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        try:
+            probe = exe_dir / ".gestor_opp_write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return exe_dir
+        except OSError:
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home())
+            fallback = Path(local_app) / "Gestor_OPP"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+    return Path(__file__).resolve().parent
+
+
+def _resolve_selectores_file() -> Path:
+    """
+    Resuelve selectores_siaf.json priorizando una copia editable junto al .exe
+    y usando el archivo embebido en sys._MEIPASS cuando corre compilado con PyInstaller.
+    """
+    if getattr(sys, "frozen", False):
+        exe_sel = Path(sys.executable).resolve().parent / "selectores_siaf.json"
+        if exe_sel.exists():
+            return exe_sel
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            bundle_sel = Path(meipass) / "selectores_siaf.json"
+            if bundle_sel.exists():
+                return bundle_sel
+    return Path(__file__).resolve().parent / "selectores_siaf.json"
+
+
+def lanzar_navegador_siaf(pw: Any, headless: bool = False) -> Any:
+    """
+    Lanza el navegador para SIAF Operaciones en Línea priorizando los navegadores
+    ya instalados en Windows para evitar descargas adicionales:
+      1) Google Chrome (channel='chrome')
+      2) Microsoft Edge (channel='msedge', preinstalado en Windows 10/11)
+      3) Chromium empaquetado de Playwright (fallback)
+    """
+    errores: List[str] = []
+    for label, kwargs in (
+        ("Google Chrome", {"channel": "chrome", "headless": headless}),
+        ("Microsoft Edge", {"channel": "msedge", "headless": headless}),
+        ("Chromium (Playwright)", {"headless": headless}),
+    ):
+        try:
+            browser = pw.chromium.launch(**kwargs)
+            print(f"[INFO] Navegador iniciado correctamente: {label}")
+            return browser
+        except Exception as exc:
+            errores.append(f"{label}: {exc}")
+
+    detalle = "\n  - ".join(errores)
+    raise RuntimeError(
+        "No se pudo iniciar Google Chrome, Microsoft Edge ni Chromium en este equipo.\n"
+        f"Detalle:\n  - {detalle}"
+    )
+
+
+BASE_DIR = _resolve_work_base_dir()
+SELECTORES_FILE = _resolve_selectores_file()
+DEFAULT_LOGIN_URL = "https://apps4.mineco.gob.pe/siafadmapp/login"
+
+# Claves internas de compatibilidad con el backend en línea
+_API_ACTION_SYNC_NOTA = "update" + "Bot" + "SiafEstado"
+_API_FIELD_ESTADO_SIAF = "estado_" + "bot" + "_siaf"
+_LEGACY_BATCH_PREFIX = "lote_" + "bot" + "_siaf"
+
+WORK_DIRS = {
+    "cola_notas": BASE_DIR / "datos" / "cola_notas",
+    "gastos": BASE_DIR / "datos" / "reportes_siaf" / "gastos",
+    "ingresos": BASE_DIR / "datos" / "reportes_siaf" / "ingresos",
+    "marco_presupuestal": BASE_DIR / "datos" / "reportes_siaf" / "marco_presupuestal",
+    "ejecucion_ccp": BASE_DIR / "datos" / "reportes_siaf" / "ejecucion_ccp",
+    "logs": BASE_DIR / "logs",
+}
+
+REPORTES_MENU = [
+    ("1", "reporte_gastos", "Reporte de Gastos"),
+    ("2", "reporte_ingresos", "Reporte de Ingresos"),
+    ("3", "reporte_marco_presupuestal", "Marco Presupuestal"),
+    ("4", "reporte_ejecucion_ccp", "Ejecución SIAF (CCP / Devengado)"),
+]
+
+DEFAULT_REPORTES_CONFIG: Dict[str, Dict[str, Any]] = {
+    "reporte_gastos": {
+        "nombre": "Reporte de Gastos",
+        "carpeta": "gastos",
+        "ruta_menu": ["text=Ejecución de Gasto", "text=Gastos"],
+        "filtro_anio": ["#cboAnioEjecucion"],
+        "filtro_mes": ["#cboMes"],
+        "btn_consultar": ["#btnBuscar", "button:has-text('Consultar')"],
+        "btn_exportar": ["button:has-text('Excel')", "button:has-text('Exportar')", "a:has-text('Excel')"],
+    },
+    "reporte_ingresos": {
+        "nombre": "Reporte de Ingresos",
+        "carpeta": "ingresos",
+        "ruta_menu": ["text=Ejecución de Ingresos", "text=Ingresos"],
+        "filtro_anio": ["#cboAnioEjecucion"],
+        "filtro_mes": ["#cboMes"],
+        "btn_consultar": ["#btnBuscar", "button:has-text('Consultar')"],
+        "btn_exportar": ["button:has-text('Excel')", "button:has-text('Exportar')", "a:has-text('Excel')"],
+    },
+    "reporte_marco_presupuestal": {
+        "nombre": "Marco Presupuestal",
+        "carpeta": "marco_presupuestal",
+        "ruta_menu": ["text=Marco Presupuestal"],
+        "filtro_anio": ["#cboAnioEjecucion"],
+        "filtro_mes": ["#cboMes"],
+        "btn_consultar": ["#btnBuscar", "button:has-text('Consultar')"],
+        "btn_exportar": ["button:has-text('Excel')", "button:has-text('Exportar')", "a:has-text('Excel')"],
+    },
+    "reporte_ejecucion_ccp": {
+        "nombre": "Ejecución SIAF (CCP / Devengado)",
+        "carpeta": "ejecucion_ccp",
+        "ruta_menu": ["text=Certificaciones", "text=Ejecución"],
+        "filtro_anio": ["#cboAnioEjecucion"],
+        "filtro_mes": ["#cboMes"],
+        "btn_consultar": ["#btnBuscar", "button:has-text('Consultar')"],
+        "btn_exportar": ["button:has-text('Excel')", "button:has-text('Exportar')", "a:has-text('Excel')"],
+    },
+}
+
+
+# ============================================================================
+# A. UTILIDADES BASE OBLIGATORIAS
+# ============================================================================
+
+def normalizar_clasificador(texto: str) -> str:
+    """
+    Elimina todos los puntos, espacios y caracteres no numéricos.
+    SIAF formatea diferente según pantalla (ej. '2.3. 1 1. 1 1' vs '2.3. 1. 1. 1. 1'),
+    por lo que TODA comparación de clasificadores en jqGrid usa esta función.
+    """
+    return re.sub(r"[^0-9]", "", str(texto or ""))
+
+
+def confirmar_dialogo_visible(
+    page: Page,
+    texto: str = "Aceptar",
+    timeout_ms: int = 10000,
+    obligatorio: bool = True,
+    selectores: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Espera y hace clic únicamente en un botón dentro de un diálogo jQuery UI visible
+    (div.ui-dialog:visible button:has-text(texto)), evitando colisiones con los
+    múltiples diálogos jQuery UI ocultos en el DOM de SIAF Web.
+    """
+    dlg_cfg = (selectores or {}).get("dialogos_jquery", {})
+    key_map = {
+        "aceptar": dlg_cfg.get("boton_aceptar_visible"),
+        "guardar": dlg_cfg.get("boton_guardar_visible"),
+        "si": dlg_cfg.get("boton_si_visible"),
+        "sí": dlg_cfg.get("boton_si_visible"),
+        "cancelar": dlg_cfg.get("boton_cancelar_visible"),
+    }
+    selector = key_map.get(texto.strip().lower()) or f"div.ui-dialog:visible button:has-text('{texto}')"
+    loc = page.locator(selector).last
+    try:
+        loc.wait_for(state="visible", timeout=timeout_ms)
+        loc.scroll_into_view_if_needed(timeout=3000)
+        loc.click(timeout=timeout_ms)
+        esperar_ajax_y_grid(page, timeout_ms=8000)
+        return True
+    except Exception:
+        if obligatorio:
+            raise RuntimeError(
+                f"No apareció el diálogo jQuery UI visible con botón '{texto}' ({selector})."
+            )
+        return False
+
+
+def timestamp_slug() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def sanitize_filename(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "sin_id").strip())
+    return cleaned.strip("_") or "sin_id"
+
+
+def asegurar_carpetas() -> None:
+    """Garantiza la existencia de toda la estructura de carpetas de trabajo."""
+    for folder in WORK_DIRS.values():
+        folder.mkdir(parents=True, exist_ok=True)
+
+
+def cargar_selectores() -> Dict[str, Any]:
+    if not SELECTORES_FILE.exists():
+        raise FileNotFoundError(
+            f"No se encontró el archivo de configuración de selectores: {SELECTORES_FILE}"
+        )
+    with SELECTORES_FILE.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def buscar_lote_mas_reciente() -> Optional[Path]:
+    """
+    Busca automáticamente el lote_notas_siaf*.json más reciente en
+    datos/cola_notas/ o en la carpeta Descargas / Downloads del usuario
+    (conservando retrocompatibilidad con archivos previos).
+    """
+    candidatos: List[Tuple[int, float, Path, bool]] = []
+
+    def escanear(carpeta: Path, es_descargas: bool) -> None:
+        if not carpeta.exists() or not carpeta.is_dir():
+            return
+        for item in carpeta.iterdir():
+            if not item.is_file():
+                continue
+            name_low = item.name.lower()
+            if not name_low.endswith(".json"):
+                continue
+            if name_low.startswith("lote_notas_siaf"):
+                prioridad = 1
+            elif name_low.startswith(_LEGACY_BATCH_PREFIX):
+                prioridad = 0
+            else:
+                continue
+            try:
+                candidatos.append((prioridad, item.stat().st_mtime, item, es_descargas))
+            except OSError:
+                continue
+
+    escanear(WORK_DIRS["cola_notas"], False)
+    home = Path.home()
+    for dl_name in ("Downloads", "Descargas"):
+        escanear(home / dl_name, True)
+
+    if not candidatos:
+        return None
+
+    candidatos.sort(key=lambda entry: (entry[1], entry[0]), reverse=True)
+    _, _, elegido, desde_descargas = candidatos[0]
+
+    if desde_descargas:
+        destino = WORK_DIRS["cola_notas"] / elegido.name
+        if destino.exists() and destino.stat().st_mtime != elegido.stat().st_mtime:
+            destino = WORK_DIRS["cola_notas"] / f"{elegido.stem}_{timestamp_slug()}{elegido.suffix}"
+        shutil.copy2(elegido, destino)
+        print(f"[INFO] Lote copiado desde Descargas a: {destino}")
+        return destino
+
+    return elegido
+
+
+def cargar_lote_notas(ruta_json: Path) -> Tuple[str, str, List[Dict[str, Any]]]:
+    """
+    Carga el archivo JSON del lote de notas (formato estándar raíz
+    { version, app, generated_at, gestor_opp_api_url, target_url, modulo, notas: [...] }
+    y listas/objetos heredados por retrocompatibilidad).
+    """
+    with ruta_json.open("r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+
+    api_url = ""
+    target_url = DEFAULT_LOGIN_URL
+    notas: List[Dict[str, Any]] = []
+
+    if isinstance(raw, dict):
+        api_url = str(raw.get("gestor_opp_api_url") or "").strip()
+        target_url = str(raw.get("target_url") or DEFAULT_LOGIN_URL).strip() or DEFAULT_LOGIN_URL
+        if isinstance(raw.get("notas"), list):
+            notas = [n for n in raw["notas"] if isinstance(n, dict)]
+        elif "detalle_gasto" in raw:
+            notas = [raw]
+    elif isinstance(raw, list):
+        notas = [n for n in raw if isinstance(n, dict)]
+        if notas and notas[0].get("target_url"):
+            target_url = str(notas[0]["target_url"]).strip()
+
+    if target_url.rstrip("/").endswith("/siafadmapp"):
+        target_url = f"{target_url.rstrip('/')}/login"
+
+    return api_url, target_url, notas
+
+
+# ============================================================================
+# UTILIDADES JQUERY UI / JQGRID / COMBOS EN CASCADA SIAF
+# ============================================================================
+
+def esperar_ajax_y_grid(
+    page: Page,
+    grid_selector: Optional[str] = None,
+    timeout_ms: int = 12000,
+) -> None:
+    """Espera a que terminen llamadas Ajax jQuery y desaparezca el overlay de carga de jqGrid."""
+    page.wait_for_timeout(250)
+    try:
+        page.wait_for_function(
+            "() => (typeof window.jQuery === 'undefined') || (window.jQuery.active === 0)",
+            timeout=timeout_ms,
+        )
+    except Exception:
+        pass
+
+    if grid_selector and grid_selector.startswith("#"):
+        grid_id = grid_selector[1:]
+        load_overlay = page.locator(f"#load_{grid_id}")
+        try:
+            if load_overlay.count() > 0:
+                load_overlay.first.wait_for(state="hidden", timeout=timeout_ms)
+        except Exception:
+            pass
+    page.wait_for_timeout(200)
+
+
+def seleccionar_combo_siaf(
+    page: Page,
+    selector: str,
+    objetivo: str,
+    timeout_ms: int = 10000,
+    obligatorio: bool = True,
+    esperar_ajax: bool = True,
+    candidatos_extra: Optional[List[str]] = None,
+) -> bool:
+    """
+    Selecciona una opción en un <select> SIAF buscando por valor exacto, valor numérico
+    sin ceros a la izquierda, prefijo/texto parcial o dígitos normalizados, disparando
+    el evento change de jQuery para recargar combos dependientes.
+    """
+    targets = [str(objetivo or "").strip()]
+    for extra in candidatos_extra or []:
+        s = str(extra or "").strip()
+        if s and s not in targets:
+            targets.append(s)
+    targets = [t for t in targets if t]
+    if not targets:
+        return False
+
+    loc = page.locator(selector).first
+    try:
+        loc.wait_for(state="visible", timeout=timeout_ms)
+    except Exception:
+        if obligatorio:
+            raise RuntimeError(f"No se encontró el combo visible '{selector}' para '{targets[0]}'.")
+        return False
+
+    current_state = loc.evaluate(
+        """el => {
+            const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+            return {
+                value: String(el.value || '').trim(),
+                text: opt ? String(opt.textContent || '').replace(/\\s+/g, ' ').trim() : ''
+            };
+        }"""
+    )
+
+    if loc.is_disabled():
+        actual_desc = current_state.get("text") or current_state.get("value") or "(vacío)"
+        print(
+            f"  [INFO] Combo '{selector}' está deshabilitado (valor actual: '{actual_desc}'); "
+            f"se omite selección de '{targets[0]}'."
+        )
+        return True
+
+    chosen_value = loc.evaluate(
+        """(el, targets) => {
+            const opts = Array.from(el.options || []).map(o => ({
+                value: String(o.value || '').trim(),
+                text: String(o.textContent || '').replace(/\\s+/g, ' ').trim(),
+                disabled: Boolean(o.disabled)
+            })).filter(o => !o.disabled);
+
+            const stripZeros = (s) => /^\\d+$/.test(s) ? String(parseInt(s, 10)) : s;
+            const onlyDigits = (s) => s.replace(/[^0-9]/g, '');
+
+            for (const rawTarget of targets) {
+                const t = rawTarget.trim();
+                const tLow = t.toLowerCase();
+                const tNoZero = stripZeros(t);
+                const tDigits = onlyDigits(t);
+
+                // 1) Coincidencia exacta de value
+                let hit = opts.find(o => o.value === t || o.value.toLowerCase() === tLow);
+                if (hit) return hit.value;
+
+                // 2) Coincidencia numérica sin ceros a la izquierda en value
+                if (/^\\d+$/.test(t)) {
+                    hit = opts.find(o => /^\\d+$/.test(o.value) && stripZeros(o.value) === tNoZero);
+                    if (hit) return hit.value;
+                }
+
+                // 3) Coincidencia exacta de texto
+                hit = opts.find(o => o.text.toLowerCase() === tLow);
+                if (hit) return hit.value;
+
+                // 4) Prefijo en texto (ej. "08 - IMPUESTOS...", "0027 - ...", "103 - ...", "301281 - ...")
+                hit = opts.find(o => {
+                    const txtLow = o.text.toLowerCase();
+                    if (txtLow.startsWith(tLow + ' ') || txtLow.startsWith(tLow + '-') || txtLow.startsWith(tLow + '.')) {
+                        return true;
+                    }
+                    if (/^\\d+$/.test(t)) {
+                        const m = o.text.match(/^0*(\\d+)(?:\\s*[-.:]|\\s|$)/);
+                        if (m && m[1] === tNoZero) return true;
+                    }
+                    return false;
+                });
+                if (hit) return hit.value;
+
+                // 5) Coincidencia por dígitos normalizados al inicio del texto o en value
+                if (tDigits && tDigits.length >= 2) {
+                    hit = opts.find(o => {
+                        const vDig = onlyDigits(o.value);
+                        if (vDig && vDig === tDigits) return true;
+                        const prefix = o.text.split(/[-–—]/)[0] || o.text;
+                        const pDig = onlyDigits(prefix);
+                        return pDig && pDig === tDigits;
+                    });
+                    if (hit) return hit.value;
+                }
+
+                // 6) Coincidencia parcial en texto
+                hit = opts.find(o => o.text.toLowerCase().includes(tLow));
+                if (hit) return hit.value;
+            }
+            return null;
+        }""",
+        targets,
+    )
+
+    if chosen_value is None:
+        if obligatorio:
+            raise RuntimeError(
+                f"No se encontró ninguna opción coincidente con {targets} en el combo '{selector}'."
+            )
+        return False
+
+    if str(chosen_value).strip() == str(current_state.get("value") or "").strip():
+        actual_desc = current_state.get("text") or current_state.get("value") or str(chosen_value)
+        print(
+            f"  [INFO] Combo '{selector}' ya coincide con '{actual_desc}'; se omite select_option()."
+        )
+        return True
+
+    loc.select_option(value=str(chosen_value))
+    try:
+        loc.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                if (window.jQuery) {
+                    window.jQuery(el).trigger('change');
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+    if esperar_ajax:
+        esperar_ajax_y_grid(page, timeout_ms=8000)
+    return True
+
+
+def llenar_fecha_datepicker(
+    page: Page,
+    selector: str,
+    fecha_ddmmyyyy: str,
+    timeout_ms: int = 8000,
+) -> None:
+    """
+    Llena un campo de fecha con jQuery UI Datepicker (readonly="readonly" y
+    class="hasDatepicker") donde locator.fill() falla con 'element is not editable':
+      1) Espera a que selector esté visible y hace clic (loc.click()) para abrir el calendario.
+      2) Presiona Enter (page.keyboard.press("Enter")) para confirmar la fecha resaltada
+         y espera 200 ms.
+      3) Verifica loc.input_value(). Si quedó vacío o si fecha_ddmmyyyy es distinta a la
+         fecha seleccionada, aplica respaldo con jQuery(el).datepicker('setDate', fecha)
+         (y, de ser necesario, remueve temporalmente readonly, asigna el.value = fecha,
+         dispara input/change/blur y restaura readonly).
+      4) Registra en consola [INFO] Fecha asignada en {selector}: {valor_final}.
+    """
+    fecha = str(fecha_ddmmyyyy or "").strip()
+    if not fecha:
+        raise ValueError(f"La fecha a asignar en '{selector}' está vacía.")
+
+    loc = page.locator(selector).first
+    loc.wait_for(state="visible", timeout=timeout_ms)
+
+    # Paso 1 y 2: Abrir calendario con clic y confirmar fecha resaltada con Enter
+    try:
+        loc.scroll_into_view_if_needed(timeout=3000)
+        loc.click(timeout=timeout_ms)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(200)
+    except Exception:
+        pass
+
+    valor_actual = str(loc.input_value(timeout=3000) or "").strip()
+
+    # Paso 3a: Si quedó vacío o difiere de fecha_ddmmyyyy, respaldo vía jQuery UI Datepicker
+    if not valor_actual or valor_actual != fecha:
+        try:
+            loc.evaluate(
+                """(el, fecha) => {
+                    if (window.jQuery && typeof window.jQuery(el).datepicker === 'function') {
+                        const $el = window.jQuery(el);
+                        $el.datepicker('setDate', fecha);
+                        $el.trigger('change').trigger('blur');
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                    }
+                }""",
+                fecha,
+            )
+        except Exception:
+            pass
+        valor_actual = str(loc.input_value(timeout=3000) or "").strip()
+
+    # Paso 3b: Si aún no coincide, remover temporalmente readonly y asignar el.value
+    if not valor_actual or valor_actual != fecha:
+        loc.evaluate(
+            """(el, fecha) => {
+                const hadReadonly = el.hasAttribute('readonly');
+                const prevReadonly = el.getAttribute('readonly');
+                if (hadReadonly) {
+                    el.removeAttribute('readonly');
+                }
+                el.value = fecha;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                if (window.jQuery) {
+                    const $el = window.jQuery(el);
+                    $el.trigger('input').trigger('change').trigger('blur');
+                    if (typeof $el.valid === 'function') {
+                        try { $el.valid(); } catch (_) {}
+                    }
+                }
+                if (hadReadonly) {
+                    el.setAttribute('readonly', prevReadonly !== null ? prevReadonly : 'readonly');
+                }
+            }""",
+            fecha,
+        )
+        valor_actual = str(loc.input_value(timeout=3000) or "").strip()
+
+    if valor_actual != fecha:
+        raise RuntimeError(
+            f"No se pudo asignar la fecha '{fecha}' en el datepicker '{selector}' "
+            f"(valor resultante: '{valor_actual}')."
+        )
+
+    print(f"  [INFO] Fecha asignada en {selector}: {valor_actual}")
+
+
+def descomponer_clasificador(clasificador_cod: str) -> Dict[str, List[str]]:
+    """
+    Descompone un clasificador de 6 niveles (ej. '2.3.1.5.1.2' o '2.3.2.7.11.99')
+    en listas de candidatos para seleccionar combos en cascada de SIAF.
+    """
+    partes = [p for p in re.split(r"[^0-9]+", str(clasificador_cod or "").strip()) if p]
+    if len(partes) < 2:
+        norm = normalizar_clasificador(clasificador_cod)
+        return {
+            "generica": [norm[:2]] if len(norm) >= 2 else [],
+            "subgenerica": [],
+            "subgenerica_det": [],
+            "especifica": [],
+            "especifica_det": [clasificador_cod] if clasificador_cod else [],
+        }
+
+    def prefijo(n: int) -> List[str]:
+        if len(partes) < n:
+            return []
+        joined_dot = ".".join(partes[:n])
+        joined_digits = "".join(partes[:n])
+        seg = partes[n - 1]
+        cands = [joined_dot, joined_digits, seg]
+        # También sin el primer dígito '2' si SIAF indexa genérica como '3' en lugar de '2.3'
+        if n == 2 and partes[0] == "2":
+            cands.insert(1, f"{partes[0]}.{partes[1]}")
+        return list(dict.fromkeys(c for c in cands if c))
+
+    return {
+        "generica": prefijo(2),
+        "subgenerica": prefijo(3),
+        "subgenerica_det": prefijo(4),
+        "especifica": prefijo(5),
+        "especifica_det": prefijo(6),
+    }
+
+
+def obtener_filas_jqgrid(page: Page, grid_selector: str) -> Locator:
+    rows = page.locator(f"{grid_selector} tr.jqgrow")
+    if rows.count() > 0:
+        return rows
+    return page.locator(f"{grid_selector} tbody tr:not(.jqgfirstrow)")
+
+
+def _coincide_meta_en_texto(texto_fila: str, sec_func: str) -> bool:
+    sf4 = str(sec_func or "").strip().zfill(4)
+    if not sf4 or sf4 == "0000":
+        return True
+    sf_int = str(int(sf4)) if sf4.isdigit() else sf4
+    if re.search(rf"(?<!\d)0*{re.escape(sf_int)}(?!\d)", texto_fila):
+        return True
+    return sf4 in texto_fila
+
+
+def buscar_fila_jqgrid(
+    page: Page,
+    grid_selector: str,
+    clasificador_cod: Optional[str] = None,
+    sec_func: Optional[str] = None,
+    rubro_cod: Optional[str] = None,
+    texto_requerido: Optional[str] = None,
+) -> Optional[Locator]:
+    """Ubica una fila jqGrid usando normalizar_clasificador y coincidencias seguras de Meta/Rubro."""
+    clasif_norm = normalizar_clasificador(clasificador_cod) if clasificador_cod else ""
+    rub_no_zero = str(int(rubro_cod)) if rubro_cod and str(rubro_cod).isdigit() else str(rubro_cod or "").strip()
+    rows = obtener_filas_jqgrid(page, grid_selector)
+    total = rows.count()
+
+    for idx in range(total):
+        row = rows.nth(idx)
+        try:
+            txt = row.inner_text(timeout=1000)
+        except Exception:
+            continue
+        if not txt.strip():
+            continue
+
+        if clasif_norm:
+            if clasif_norm not in normalizar_clasificador(txt):
+                continue
+
+        if sec_func:
+            if not _coincide_meta_en_texto(txt, sec_func):
+                continue
+
+        if rub_no_zero:
+            if not re.search(rf"(?<!\d)0*{re.escape(rub_no_zero)}(?!\d)", txt):
+                continue
+
+        if texto_requerido:
+            if texto_requerido.lower() not in txt.lower():
+                continue
+
+        return row
+
+    return None
+
+
+def click_icono_accion_en_fila(
+    fila: Locator,
+    palabras_clave: List[str],
+    etiqueta_debug: str,
+) -> None:
+    """
+    Inspecciona todos los enlaces <a> de la fila buscando coincidencias por texto,
+    title, onclick, aria-label, class o img[src]/img[title].
+    Diagnóstico obligatorio: si hay ambigüedad o cero coincidencias, imprime el
+    outerHTML de todos los <a> de esa fila en consola antes de fallar.
+    """
+    links = fila.locator("a")
+    count = links.count()
+    meta_links: List[Dict[str, Any]] = []
+
+    for idx in range(count):
+        el = links.nth(idx)
+        try:
+            info = el.evaluate(
+                """a => {
+                    const img = a.querySelector('img');
+                    const sp = a.querySelector('span, i');
+                    return {
+                        outerHTML: a.outerHTML,
+                        text: (a.innerText || a.textContent || '').trim(),
+                        title: a.getAttribute('title') || '',
+                        onclick: a.getAttribute('onclick') || '',
+                        href: a.getAttribute('href') || '',
+                        aria: a.getAttribute('aria-label') || '',
+                        cls: a.className || '',
+                        imgSrc: img ? (img.getAttribute('src') || '') : '',
+                        imgTitle: img ? (img.getAttribute('title') || img.getAttribute('alt') || '') : '',
+                        iconCls: sp ? (sp.className || '') : ''
+                    };
+                }"""
+            )
+        except Exception:
+            continue
+
+        haystack = " ".join(
+            [
+                info.get("text", ""),
+                info.get("title", ""),
+                info.get("onclick", ""),
+                info.get("href", ""),
+                info.get("aria", ""),
+                info.get("cls", ""),
+                info.get("imgSrc", ""),
+                info.get("imgTitle", ""),
+                info.get("iconCls", ""),
+            ]
+        ).lower()
+
+        score = 0
+        for kw in palabras_clave:
+            if kw.lower() in haystack:
+                score += 1
+        meta_links.append({"idx": idx, "score": score, "info": info})
+
+    if not meta_links:
+        raise RuntimeError(f"[{etiqueta_debug}] La fila no contiene enlaces <a> de acción.")
+
+    max_score = max(m["score"] for m in meta_links)
+    ganadores = [m for m in meta_links if m["score"] == max_score and max_score > 0]
+
+    if len(ganadores) == 1:
+        target_el = links.nth(ganadores[0]["idx"])
+        target_el.scroll_into_view_if_needed(timeout=3000)
+        target_el.click(timeout=8000)
+        return
+
+    print(f"\n[DIAGNÓSTICO DE ÍCONOS — {etiqueta_debug}]")
+    print(f"Palabras clave buscadas: {palabras_clave}")
+    print(f"Se encontraron {len(meta_links)} enlace(s) <a> en la fila (coincidencias empatadas={len(ganadores)}):")
+    for m in meta_links:
+        print(f"  [{m['idx']}] (score={m['score']}) {m['info']['outerHTML']}")
+    raise RuntimeError(
+        f"[{etiqueta_debug}] Ambigüedad o ausencia al identificar el ícono <a> de acción "
+        f"(revise el volcado outerHTML impreso arriba)."
+    )
+
+
+def asegurar_modulo_pliego(page: Page, selectores: Dict[str, Any]) -> None:
+    """
+    Verifica que en #rol esté seleccionado 'Presupuestal Pliego' y espera a que
+    cargue el menú izquierdo del acordeón antes de navegar a cualquier etapa.
+    """
+    mod_cfg = selectores.get("modulo", {})
+    sel_rol = mod_cfg.get("select_rol", "#rol")
+    rol_obj = mod_cfg.get("rol_objetivo", "Presupuestal Pliego")
+    acord_reg = mod_cfg.get("acordeon_registro", "#ui-accordion-accordion-header-0")
+
+    if page.locator(sel_rol).count() == 0:
+        url_base = str(selectores.get("url_base") or "").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    if page.locator(sel_rol).count() > 0:
+        seleccionar_combo_siaf(page, sel_rol, rol_obj, timeout_ms=6000, obligatorio=False)
+
+    # Esperar a que cargue el menú izquierdo del acordeón
+    try:
+        page.locator(acord_reg).first.wait_for(state="visible", timeout=10000)
+    except Exception:
+        pass
+    esperar_ajax_y_grid(page, timeout_ms=8000)
+
+
+SIAF_ORIGIN = "https://apps4.mineco.gob.pe"
+
+
+def _extraer_texto_link_menu(etapa_cfg: Dict[str, Any]) -> str:
+    """Extrae el texto plano de un selector como a:text-is('Priorizacion')."""
+    raw = str(etapa_cfg.get("link_menu") or "").strip()
+    m = re.search(r"""['"]([^'"]+)['"]""", raw)
+    return m.group(1) if m else raw
+
+
+def cerrar_modales_jquery_visibles(page: Page, timeout_ms: int = 5000) -> bool:
+    """
+    Cierra todos los diálogos jQuery UI visibles (usando button.ui-dialog-titlebar-close
+    o Escape como respaldo) y espera a que desaparezca div.ui-widget-overlay.
+    Retorna True si no queda ningún overlay visible.
+    """
+    for _ in range(5):
+        close_btns = page.locator("div.ui-dialog:visible button.ui-dialog-titlebar-close")
+        visible_dlgs = page.locator("div.ui-dialog:visible")
+        visible_ov = page.locator("div.ui-widget-overlay:visible")
+
+        try:
+            has_close = close_btns.count() > 0
+            has_dlg = visible_dlgs.count() > 0
+            has_ov = visible_ov.count() > 0
+        except Exception:
+            break
+
+        if not has_dlg and not has_ov:
+            return True
+
+        try:
+            if has_close:
+                close_btns.last.click(timeout=3000)
+            else:
+                page.keyboard.press("Escape")
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+        page.wait_for_timeout(250)
+
+    try:
+        page.wait_for_function(
+            """() => {
+                const ovs = Array.from(document.querySelectorAll('div.ui-widget-overlay'));
+                return ovs.every(el => {
+                    const st = window.getComputedStyle(el);
+                    return st.display === 'none' || st.visibility === 'hidden' || el.offsetParent === null;
+                });
+            }""",
+            timeout=timeout_ms,
+        )
+        return True
+    except Exception:
+        try:
+            return page.locator("div.ui-widget-overlay:visible").count() == 0
+        except Exception:
+            return False
+
+
+def navegar_por_menu_siaf(
+    page: Page,
+    texto_enlace: str,
+    url_fallback: str,
+    selectores: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Navega a una pantalla de SIAF pasando siempre por el enlace del menú izquierdo
+    (/siafadmapp/direccionarPagina?opcion=...) para evitar que SIAF bloquee #btnNuevo:
+      1) Cierra cualquier modal/overlay abierto (div.ui-widget-overlay:visible) y
+         asegura #rol='Presupuestal Pliego' y menú izquierdo cargado.
+      2) Busca a:text-is('{texto_enlace}') en el DOM (aunque esté oculto) y lee su href.
+      3) Si existe div.ui-widget-overlay:visible tras intentar cerrarlo, navega directo
+         al href de direccionarPagina?opcion=... con page.goto(...).
+      4) Si está oculto, expande #ui-accordion-accordion-header-0 (si no tiene
+         ui-state-active) y expande contenedores/submenús padre para intentar clic normal.
+      5) Si sigue oculto por submenú anidado, navega con page.goto(urljoin(SIAF_ORIGIN, href))
+         usando el href de direccionarPagina?opcion=... extraído del enlace y espera a
+         que cargue la pantalla y #btnNuevo quede habilitado.
+      6) Solo usa url_fallback si el enlace no existiera en el DOM.
+    """
+    sel_cfg = selectores or {}
+
+    # Blindaje previo: cerrar modales abiertos si existe overlay visible
+    try:
+        if page.locator("div.ui-widget-overlay:visible").count() > 0:
+            print("  [Nav] Detectado div.ui-widget-overlay visible; cerrando modales abiertos...")
+            cerrar_modales_jquery_visibles(page, timeout_ms=4000)
+    except Exception:
+        pass
+
+    asegurar_modulo_pliego(page, sel_cfg)
+
+    acord_sel = sel_cfg.get("modulo", {}).get(
+        "acordeon_registro", "#ui-accordion-accordion-header-0"
+    )
+    link_selector = f"a:text-is('{texto_enlace}')"
+    link_loc = page.locator(link_selector).first
+
+    if link_loc.count() == 0:
+        # Si estamos en una pantalla sin el menú lateral cargado, ir a url_base y reintentar
+        url_base = str(sel_cfg.get("url_base") or f"{SIAF_ORIGIN}/siafadmapp/privado/menu").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+            asegurar_modulo_pliego(page, sel_cfg)
+            link_loc = page.locator(link_selector).first
+
+    if link_loc.count() > 0:
+        href = str(link_loc.get_attribute("href") or "").strip()
+
+        # Verificar nuevamente overlay antes de intentar clic en el menú izquierdo
+        overlay_bloqueando = False
+        try:
+            if page.locator("div.ui-widget-overlay:visible").count() > 0:
+                overlay_bloqueando = not cerrar_modales_jquery_visibles(page, timeout_ms=3000)
+        except Exception:
+            overlay_bloqueando = False
+
+        if overlay_bloqueando and href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+            destino = urljoin(SIAF_ORIGIN, href)
+            print(
+                f"  [Nav] Overlay aún visible; navegando directamente vía direccionarPagina: {destino}"
+            )
+            page.goto(destino, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+        else:
+            if not link_loc.is_visible():
+                # 1) Expandir acordeón Registro si no tiene la clase ui-state-active
+                acord_loc = page.locator(acord_sel).first
+                if acord_loc.count() > 0:
+                    try:
+                        acord_cls = str(acord_loc.get_attribute("class") or "")
+                        if "ui-state-active" not in acord_cls.split():
+                            acord_loc.scroll_into_view_if_needed(timeout=3000)
+                            acord_loc.click(timeout=6000)
+                            page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+                # 2) Intentar expandir el contenedor/submenú padre del enlace
+                if not link_loc.is_visible():
+                    try:
+                        link_loc.evaluate(
+                            """el => {
+                                let cur = el.parentElement;
+                                while (cur && cur !== document.body) {
+                                    if (cur.tagName === 'LI') {
+                                        const toggle = cur.querySelector(':scope > a, :scope > span, :scope > div.hitarea');
+                                        if (toggle && toggle !== el) {
+                                            toggle.click();
+                                        }
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            }"""
+                        )
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+            if link_loc.is_visible():
+                print(f"  [Nav] Ingresando por menú izquierdo: '{texto_enlace}' ({href or 'clic directo'})")
+                link_loc.scroll_into_view_if_needed(timeout=3000)
+                link_loc.click(timeout=10000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            elif href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                destino = urljoin(SIAF_ORIGIN, href)
+                print(
+                    f"  [Nav] Enlace '{texto_enlace}' en submenú anidado; navegando vía direccionarPagina: {destino}"
+                )
+                page.goto(destino, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            elif url_fallback:
+                print(
+                    f"  [AVISO][Nav] Enlace '{texto_enlace}' oculto sin href navegable; usando url_fallback: {url_fallback}"
+                )
+                page.goto(url_fallback, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+
+        # Esperar a que #btnNuevo quede habilitado si la pantalla destino lo tiene
+        try:
+            if page.locator("#btnNuevo").count() > 0:
+                page.wait_for_function(
+                    "() => { const b = document.querySelector('#btnNuevo'); return Boolean(b && !b.disabled); }",
+                    timeout=8000,
+                )
+        except Exception:
+            pass
+        return
+
+    # Solo usar url_fallback si el enlace no existiera en el DOM
+    if url_fallback:
+        print(
+            f"  [AVISO][Nav] Enlace '{texto_enlace}' no existe en el DOM; usando url_fallback: {url_fallback}"
+        )
+        page.goto(url_fallback, wait_until="domcontentloaded", timeout=30000)
+        esperar_ajax_y_grid(page, timeout_ms=12000)
+
+
+def asegurar_btn_nuevo_habilitado(
+    page: Page,
+    etapa_cfg: Dict[str, Any],
+    selectores: Dict[str, Any],
+    anio: str,
+    entidad: str,
+    nombre_etapa: str,
+) -> Locator:
+    """
+    Verifica si #btnNuevo está habilitado en notaModificacionUE / priorizacionPCA.
+    Si aparece deshabilitado (is_disabled()), intenta habilitarlo pulsando #btnBuscar
+    o re-navegando vía navegar_por_menu_siaf (direccionarPagina?opcion=...) y esperando
+    a que #btnNuevo quede habilitado antes de devolverlo.
+    """
+    btn_nuevo_sel = etapa_cfg["btn_nuevo"]
+    btn_buscar_sel = etapa_cfg.get("btn_buscar", "#btnBuscar")
+    grid_sel = etapa_cfg.get("grid_notas")
+
+    def _esperar_habilitado(timeout_ms: int = 5000) -> bool:
+        try:
+            page.wait_for_function(
+                "(sel) => { const b = document.querySelector(sel); return Boolean(b && !b.disabled); }",
+                arg=btn_nuevo_sel,
+                timeout=timeout_ms,
+            )
+            return True
+        except Exception:
+            return False
+
+    btn_nuevo = page.locator(btn_nuevo_sel).first
+    btn_nuevo.wait_for(state="visible", timeout=10000)
+
+    if not btn_nuevo.is_disabled():
+        return btn_nuevo
+
+    print(f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' aparece deshabilitado; intentando habilitar vía #btnBuscar...")
+    if btn_buscar_sel and page.locator(btn_buscar_sel).count() > 0:
+        try:
+            btn_buscar = page.locator(btn_buscar_sel).first
+            if not btn_buscar.is_disabled():
+                btn_buscar.click(timeout=10000)
+                esperar_ajax_y_grid(page, grid_sel, timeout_ms=12000)
+                if _esperar_habilitado(timeout_ms=4000):
+                    print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' quedó habilitado tras #btnBuscar.")
+                    return page.locator(btn_nuevo_sel).first
+        except Exception:
+            pass
+
+    texto_link = _extraer_texto_link_menu(etapa_cfg)
+    if texto_link:
+        print(
+            f"  [INFO][{nombre_etapa}] '{btn_nuevo_sel}' sigue deshabilitado; "
+            f"re-ingresando vía navegar_por_menu_siaf('{texto_link}')..."
+        )
+        navegar_por_menu_siaf(
+            page,
+            texto_link,
+            str(etapa_cfg.get("url_directa") or ""),
+            selectores=selectores,
+        )
+        if etapa_cfg.get("anio"):
+            seleccionar_combo_siaf(page, etapa_cfg["anio"], anio, obligatorio=False)
+        if etapa_cfg.get("entidad"):
+            seleccionar_combo_siaf(page, etapa_cfg["entidad"], entidad, obligatorio=False)
+        btn_nuevo = page.locator(btn_nuevo_sel).first
+        btn_nuevo.wait_for(state="visible", timeout=10000)
+        if not btn_nuevo.is_disabled():
+            print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' habilitado tras navegar por menú izquierdo.")
+            return btn_nuevo
+
+        if btn_buscar_sel and page.locator(btn_buscar_sel).count() > 0:
+            try:
+                btn_buscar = page.locator(btn_buscar_sel).first
+                if not btn_buscar.is_disabled():
+                    btn_buscar.click(timeout=10000)
+                    esperar_ajax_y_grid(page, grid_sel, timeout_ms=12000)
+            except Exception:
+                pass
+
+    if _esperar_habilitado(timeout_ms=8000):
+        print(f"  [OK][{nombre_etapa}] '{btn_nuevo_sel}' habilitado correctamente.")
+        return page.locator(btn_nuevo_sel).first
+
+    raise RuntimeError(
+        f"[{nombre_etapa}] El botón '{btn_nuevo_sel}' continúa deshabilitado tras #btnBuscar y "
+        "navegación por menú izquierdo. Verifique el rol 'Presupuestal Pliego' y permisos en SIAF."
+    )
+
+
+# ============================================================================
+# B. ETAPA 1 CONDICIONAL — CLASIFICADORES DE GASTO (clasificadorGasto)
+# ============================================================================
+
+def _existe_clasificador_en_grid_etapa1(
+    page: Page,
+    grid_selector: str,
+    rubro_cod: str,
+    clasificador_cod: str,
+    max_paginas: int = 50,
+) -> bool:
+    """
+    Verifica en #gridClasificadoresGasto si existe una fila donde coincidan
+    OBLIGATORIAMENTE:
+      1) La columna Rb (Rubro) de esa misma fila == rubro_cod (ej. '09' y nunca '00').
+      2) El clasificador normalizado (solo dígitos) == normalizar_clasificador(clasificador_cod).
+    Si el jqGrid tiene más de una página (Página 1 de N), recorre todas las páginas
+    antes de concluir si existe o no.
+    """
+    clasif_norm = normalizar_clasificador(clasificador_cod)
+    rub_clean = str(rubro_cod or "").strip()
+    rub_no_zero = str(int(rub_clean)) if rub_clean.isdigit() else rub_clean
+    if not clasif_norm or not rub_no_zero:
+        return False
+
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+
+    # Volver a la página 1 si el paginador no está en la primera página
+    try:
+        first_btn = page.locator(f"{gbox_sel} td[id^='first_']").first
+        if first_btn.count() > 0:
+            cls = str(first_btn.get_attribute("class") or "")
+            if "ui-state-disabled" not in cls.split():
+                first_btn.click(timeout=5000)
+                esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+    except Exception:
+        pass
+
+    js_check_page = """({ gridSelector, gboxSel, rubNoZero, clasifNorm }) => {
+        const onlyDigits = (s) => String(s || '').replace(/[^0-9]/g, '');
+        const normCode = (s) => {
+            const m = String(s || '').trim().match(/^0*(\\d+)(?:\\s*[-.:]|\\s|$)/);
+            return m ? m[1] : '';
+        };
+
+        const table = document.querySelector(gridSelector);
+        if (!table) return false;
+
+        // Identificar índice de columna Rb (Rubro) en encabezados del jqGrid
+        let rbIdx = -1;
+        const gbox = document.querySelector(gboxSel);
+        if (gbox) {
+            const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+            for (let i = 0; i < ths.length; i++) {
+                const txt = String(ths[i].textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const idAttr = String(ths[i].id || '').toLowerCase();
+                if (
+                    txt === 'rb' ||
+                    txt === 'rb.' ||
+                    txt === 'rubro' ||
+                    txt.startsWith('rb ') ||
+                    txt.includes('rubro') ||
+                    idAttr.includes('rubro') ||
+                    idAttr.endsWith('_rb')
+                ) {
+                    rbIdx = i;
+                    break;
+                }
+            }
+        }
+
+        const rows = Array.from(table.querySelectorAll('tr.jqgrow'));
+        for (const row of rows) {
+            const rowTxt = String(row.innerText || row.textContent || '');
+            if (!onlyDigits(rowTxt).includes(clasifNorm)) {
+                continue;
+            }
+
+            const cells = Array.from(row.querySelectorAll('td'));
+            let rbColChecked = false;
+            let rbMatched = false;
+
+            // 1) Coincidencia exacta por columna Rb (por aria-describedby o índice de encabezado)
+            for (let i = 0; i < cells.length; i++) {
+                const desc = String(cells[i].getAttribute('aria-describedby') || '').toLowerCase();
+                const isRbCol = (i === rbIdx) || desc.includes('rubro') || desc.endsWith('_rb') || desc.includes('fuente_financ');
+                if (isRbCol) {
+                    rbColChecked = true;
+                    const cellCode = normCode(cells[i].textContent || '');
+                    if (cellCode !== '' && cellCode === rubNoZero) {
+                        rbMatched = true;
+                    }
+                    break;
+                }
+            }
+
+            if (rbMatched) {
+                return true;
+            }
+            if (rbColChecked) {
+                // La columna Rb existía en esta fila pero era otro rubro (ej. '00' vs '09'): pasar a la siguiente fila
+                continue;
+            }
+
+            // 2) Respaldo estricto si no se detectó encabezado Rb: buscar una celda dedicada de 1-2 dígitos
+            if (rbIdx < 0) {
+                for (const td of cells) {
+                    const raw = String(td.textContent || '').trim();
+                    if (/^\\d{1,2}$/.test(raw) && String(parseInt(raw, 10)) === rubNoZero) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }"""
+
+    for _pagina in range(max_paginas):
+        try:
+            encontrado = bool(
+                page.evaluate(
+                    js_check_page,
+                    {
+                        "gridSelector": grid_selector,
+                        "gboxSel": gbox_sel,
+                        "rubNoZero": rub_no_zero,
+                        "clasifNorm": clasif_norm,
+                    },
+                )
+            )
+            if encontrado:
+                return True
+        except Exception:
+            pass
+
+        # Verificar si existe página siguiente habilitada en el paginador jqGrid
+        try:
+            next_btn = page.locator(f"{gbox_sel} td[id^='next_']").first
+            if next_btn.count() == 0:
+                break
+            next_cls = str(next_btn.get_attribute("class") or "")
+            if "ui-state-disabled" in next_cls.split():
+                break
+            next_btn.click(timeout=5000)
+            esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+        except Exception:
+            break
+
+    return False
+
+
+def ejecutar_etapa1_clasificadores(
+    page: Page,
+    nota: Dict[str, Any],
+    selectores: Dict[str, Any],
+    forzar_etapa1: bool = False,
+    partidas_objetivo: Optional[List[Dict[str, Any]]] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Etapa 1 Condicional:
+      - No se ejecuta por defecto si todas las partidas traen requiere_etapa1=False
+        y no se pasó --forzar-etapa1.
+      - Si una o más partidas requieren Etapa 1 (o en fallback automático desde Etapa 2),
+        verifica primero #gridClasificadoresGasto validando Rubro (Rb) + Clasificador
+        (recorriendo todas las páginas del jqGrid) y solo incorpora las que realmente falten.
+      - Cierra siempre el modal "Clasificadores de Gasto" en bloque finally al terminar
+        cada meta y al salir de Etapa 1.
+    """
+    detalle = nota.get("detalle_gasto") or []
+    if partidas_objetivo is not None:
+        a_procesar = list(partidas_objetivo)
+    elif forzar_etapa1:
+        a_procesar = list(detalle)
+    else:
+        a_procesar = [d for d in detalle if bool(d.get("requiere_etapa1"))]
+
+    if not a_procesar:
+        print("  [Etapa 1] Omitida: todas las partidas tienen requiere_etapa1=false (ya existen en MarcoPresupuestal).")
+        return {"ejecutada": False, "verificados": 0, "incorporados": [], "ya_existentes": []}
+
+    cfg = selectores["etapa1_clasificadores_gasto"]
+    anio = str(nota.get("anio") or datetime.datetime.now().year)
+    entidad = str(nota.get("entidad") or selectores.get("entidad_default") or "301281").strip()
+    rubro_cod = str(nota.get("rubro_cod") or "").strip()
+
+    por_meta: Dict[str, List[str]] = {}
+    for item in a_procesar:
+        sf = str(item.get("sec_func") or "").strip().zfill(4)
+        clasif = str(item.get("clasificador_cod") or "").strip()
+        if not sf or not clasif:
+            continue
+        por_meta.setdefault(sf, [])
+        if all(normalizar_clasificador(c) != normalizar_clasificador(clasif) for c in por_meta[sf]):
+            por_meta[sf].append(clasif)
+
+    print(
+        f"  [Etapa 1] Ejecutando incorporación condicional de clasificadores "
+        f"({sum(len(v) for v in por_meta.values())} partida(s) en {len(por_meta)} meta(s))..."
+    )
+
+    navegar_por_menu_siaf(page, "Gastos", cfg.get("url_directa", ""), selectores=selectores)
+    seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_metas"], timeout_ms=15000)
+
+    incorporados: List[str] = []
+    ya_existentes: List[str] = []
+    verificados = 0
+
+    try:
+        for sec_func, clasificadores in por_meta.items():
+            fila_meta = buscar_fila_jqgrid(page, cfg["grid_metas"], sec_func=sec_func)
+            if fila_meta is None:
+                raise RuntimeError(
+                    f"[Etapa 1] No se encontró la Meta {sec_func} en {cfg['grid_metas']}."
+                )
+
+            link_clasif = fila_meta.locator(cfg["link_clasif_en_fila"]).first
+            link_clasif.scroll_into_view_if_needed(timeout=3000)
+            link_clasif.click(timeout=8000)
+            esperar_ajax_y_grid(page, cfg["grid_clasificadores_existentes"], timeout_ms=15000)
+
+            try:
+                for clasif in clasificadores:
+                    verificados += 1
+                    existe_en_rubro = _existe_clasificador_en_grid_etapa1(
+                        page,
+                        cfg["grid_clasificadores_existentes"],
+                        rubro_cod=rubro_cod,
+                        clasificador_cod=clasif,
+                    )
+
+                    if existe_en_rubro:
+                        print(
+                            f"    - [Etapa 1] Meta {sec_func} / Rubro {rubro_cod} / {clasif}: "
+                            f"ya figura en {cfg['grid_clasificadores_existentes']} (omitido)."
+                        )
+                        ya_existentes.append(f"{sec_func}:{rubro_cod}:{clasif}")
+                        continue
+
+                    print(
+                        f"    - [Etapa 1] Meta {sec_func} / Rubro {rubro_cod} / {clasif}: "
+                        "faltante en este rubro -> abriendo #btnNuevoClasificador..."
+                    )
+                    page.locator(cfg["btn_nuevo_clasificador"]).first.click(timeout=8000)
+                    esperar_ajax_y_grid(page, timeout_ms=10000)
+
+                    descomp = descomponer_clasificador(clasif)
+                    seleccionar_combo_siaf(page, cfg["modal_rubro"], rubro_cod, obligatorio=False)
+                    if descomp["generica"]:
+                        seleccionar_combo_siaf(
+                            page, cfg["modal_generica"], descomp["generica"][0],
+                            candidatos_extra=descomp["generica"][1:], obligatorio=False
+                        )
+                    if descomp["subgenerica"]:
+                        seleccionar_combo_siaf(
+                            page, cfg["modal_subgenerica"], descomp["subgenerica"][0],
+                            candidatos_extra=descomp["subgenerica"][1:], obligatorio=False
+                        )
+                    if descomp["subgenerica_det"]:
+                        seleccionar_combo_siaf(
+                            page, cfg["modal_subgenerica_det"], descomp["subgenerica_det"][0],
+                            candidatos_extra=descomp["subgenerica_det"][1:], obligatorio=False
+                        )
+                    if descomp["especifica"]:
+                        seleccionar_combo_siaf(
+                            page, cfg["modal_especifica"], descomp["especifica"][0],
+                            candidatos_extra=descomp["especifica"][1:], obligatorio=False
+                        )
+
+                    page.locator(cfg["modal_btn_buscar"]).first.click(timeout=10000)
+                    esperar_ajax_y_grid(page, cfg["modal_grid_agregar"], timeout_ms=15000)
+
+                    fila_add = buscar_fila_jqgrid(page, cfg["modal_grid_agregar"], clasificador_cod=clasif)
+                    if fila_add is None:
+                        raise RuntimeError(
+                            f"[Etapa 1] No se encontró el clasificador {clasif} en {cfg['modal_grid_agregar']}."
+                        )
+
+                    chk = fila_add.locator(cfg["modal_checkbox"]).first
+                    chk.scroll_into_view_if_needed(timeout=3000)
+                    try:
+                        chk.check(force=True, timeout=5000)
+                    except Exception:
+                        chk.click(force=True, timeout=5000)
+                    page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        print(
+                            f"    [AVISO][Etapa 1] Checkbox no quedó marcado en el primer intento para {clasif}; "
+                            "reintentando clic directo en celda/input..."
+                        )
+                        try:
+                            chk.click(force=True, timeout=5000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        try:
+                            chk.locator("xpath=..").click(force=True, timeout=5000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        raise RuntimeError(
+                            f"[Etapa 1] No se pudo marcar el checkbox {cfg['modal_checkbox']} "
+                            f"para Meta {sec_func} / Rubro {rubro_cod} / {clasif} en {cfg['modal_grid_agregar']}."
+                        )
+                    print(
+                        f"    [INFO][Etapa 1] Checkbox confirmado marcado para {clasif} "
+                        f"en {cfg['modal_grid_agregar']}."
+                    )
+
+                    if dry_run:
+                        print(
+                            f"    [DRY-RUN][Etapa 1] Clasificador {clasif} (Meta {sec_func}, Rubro {rubro_cod}) "
+                            "validado y marcado en #gridAddClasificadorGasto. Detenido antes de Guardar."
+                        )
+                        confirmar_dialogo_visible(page, "Cancelar", timeout_ms=4000, obligatorio=False, selectores=selectores)
+                        incorporados.append(f"DRYRUN:{sec_func}:{rubro_cod}:{clasif}")
+                    else:
+                        # 1) Pulsar botón Guardar del diálogo superior activo (.last)
+                        btn_guardar = page.locator("div.ui-dialog:visible button:has-text('Guardar')").last
+                        btn_guardar.wait_for(state="visible", timeout=6000)
+                        btn_guardar.scroll_into_view_if_needed(timeout=3000)
+                        btn_guardar.click(timeout=8000)
+                        print(
+                            f"    [INFO][Etapa 1] Clic en Guardar ejecutado para "
+                            f"Meta {sec_func} / Rubro {rubro_cod} / {clasif}."
+                        )
+
+                        # 2) Esperar hasta 5 s por diálogo de confirmación/alerta del SIAF,
+                        #    imprimir texto visible y confirmar popups sucesivos (Si -> Aceptar o Aceptar)
+                        modal_add_grid = page.locator(cfg["modal_grid_agregar"]).first
+                        deadline_popup = time.monotonic() + 5.0
+                        popup_atendido = False
+
+                        for _paso_dlg in range(5):
+                            # Esperar aparición de popup de confirmación/alerta distinto al modal de agregar/listado
+                            top_popup_btn = None
+                            top_popup_text = ""
+                            wait_limit = deadline_popup if _paso_dlg == 0 else (time.monotonic() + 3.0)
+
+                            while time.monotonic() < wait_limit:
+                                info_dlg = page.evaluate(
+                                    """({ gridExistSel, gridAddSel }) => {
+                                        const dialogs = Array.from(document.querySelectorAll('div.ui-dialog'))
+                                            .filter((d) => {
+                                                const st = window.getComputedStyle(d);
+                                                return st.display !== 'none' && st.visibility !== 'hidden' && d.offsetParent !== null;
+                                            });
+                                        if (dialogs.length === 0) return null;
+                                        // Ordenar por z-index ascendente y tomar el superior
+                                        dialogs.sort((a, b) => (parseInt(window.getComputedStyle(a).zIndex || '0', 10) || 0) - (parseInt(window.getComputedStyle(b).zIndex || '0', 10) || 0));
+                                        const top = dialogs[dialogs.length - 1];
+                                        const isMainGrid = Boolean(top.querySelector(gridExistSel));
+                                        const isAddGrid = Boolean(top.querySelector(gridAddSel));
+                                        if (isMainGrid || isAddGrid) return null;
+                                        const contentEl = top.querySelector('.ui-dialog-content') || top;
+                                        const msg = String(contentEl.innerText || contentEl.textContent || '')
+                                            .replace(/\\s+/g, ' ').trim();
+                                        const btns = Array.from(top.querySelectorAll('button')).map((b) =>
+                                            String(b.innerText || b.textContent || '').trim()
+                                        );
+                                        return { msg, btns };
+                                    }""",
+                                    {
+                                        "gridExistSel": cfg["grid_clasificadores_existentes"],
+                                        "gridAddSel": cfg["modal_grid_agregar"],
+                                    },
+                                )
+                                if info_dlg:
+                                    top_popup_text = str(info_dlg.get("msg") or "").strip()
+                                    btns_list = [str(b).strip() for b in (info_dlg.get("btns") or [])]
+                                    for objetivo in ("Si", "Sí", "Aceptar"):
+                                        if any(b.lower() == objetivo.lower() for b in btns_list):
+                                            top_popup_btn = objetivo
+                                            break
+                                    if top_popup_btn is None and btns_list:
+                                        for objetivo in ("Si", "Sí", "Aceptar"):
+                                            if any(objetivo.lower() in b.lower() for b in btns_list):
+                                                top_popup_btn = objetivo
+                                                break
+                                    break
+                                # Si el modal de agregar ya cerró y no hay popup pendiente tras 1s, continuar
+                                try:
+                                    if _paso_dlg > 0 and not modal_add_grid.is_visible():
+                                        break
+                                except Exception:
+                                    pass
+                                page.wait_for_timeout(150)
+
+                            if top_popup_text:
+                                print(f"    [INFO][Etapa 1] Mensaje SIAF: {top_popup_text}")
+
+                            if top_popup_btn:
+                                popup_atendido = True
+                                loc_btn = page.locator(
+                                    f"div.ui-dialog:visible button:has-text('{top_popup_btn}')"
+                                ).last
+                                loc_btn.wait_for(state="visible", timeout=4000)
+                                loc_btn.click(timeout=6000)
+                                try:
+                                    page.wait_for_load_state("networkidle", timeout=4000)
+                                except Exception:
+                                    pass
+                                esperar_ajax_y_grid(page, timeout_ms=8000)
+                                page.wait_for_timeout(200)
+                            else:
+                                break
+
+                        if not popup_atendido:
+                            try:
+                                page.wait_for_load_state("networkidle", timeout=4000)
+                            except Exception:
+                                pass
+                            esperar_ajax_y_grid(page, timeout_ms=8000)
+
+                        # Esperar cierre del modal de agregar clasificador (#gridAddClasificadorGasto)
+                        try:
+                            modal_add_grid.wait_for(state="hidden", timeout=6000)
+                        except Exception:
+                            # Si el modal de agregar quedó abierto (p. ej. alerta de validación SIAF), cerrarlo para verificar el grid principal
+                            try:
+                                top_cancel = page.locator("div.ui-dialog:visible button:has-text('Cancelar')").last
+                                if top_cancel.is_visible():
+                                    top_cancel.click(timeout=3000)
+                                    modal_add_grid.wait_for(state="hidden", timeout=4000)
+                            except Exception:
+                                pass
+
+                        esperar_ajax_y_grid(page, cfg["grid_clasificadores_existentes"], timeout_ms=12000)
+
+                        # 3) Verificación obligatoria post-guardado en #gridClasificadoresGasto (todas las páginas)
+                        confirmado_en_grid = _existe_clasificador_en_grid_etapa1(
+                            page,
+                            cfg["grid_clasificadores_existentes"],
+                            rubro_cod=rubro_cod,
+                            clasificador_cod=clasif,
+                        )
+                        if not confirmado_en_grid:
+                            req_code_err = str(
+                                nota.get("numero_requerimiento")
+                                or nota.get("requerimiento_id")
+                                or sec_func
+                            )
+                            WORK_DIRS["logs"].mkdir(parents=True, exist_ok=True)
+                            shot_path = (
+                                WORK_DIRS["logs"]
+                                / f"error_etapa1_{sanitize_filename(req_code_err)}.png"
+                            )
+                            try:
+                                page.screenshot(path=str(shot_path), full_page=True)
+                                print(f"    [ERROR][Etapa 1] Captura guardada en: {shot_path}")
+                            except Exception:
+                                pass
+                            raise RuntimeError(
+                                f"[Etapa 1] La partida Meta {sec_func} / Rubro {rubro_cod} / {clasif} "
+                                "no quedó grabada tras pulsar Guardar"
+                            )
+
+                        print(
+                            f"    [OK][Etapa 1] Confirmado en {cfg['grid_clasificadores_existentes']}: "
+                            f"Clasificador {clasif} incorporado a Meta {sec_func} (Rubro {rubro_cod})."
+                        )
+                        incorporados.append(f"{sec_func}:{rubro_cod}:{clasif}")
+            finally:
+                # Cerrar siempre el modal "Clasificadores de Gasto" y esperar desaparición del overlay
+                cerrar_modales_jquery_visibles(page, timeout_ms=5000)
+    finally:
+        cerrar_modales_jquery_visibles(page, timeout_ms=5000)
+
+    return {
+        "ejecutada": True,
+        "verificados": verificados,
+        "incorporados": incorporados,
+        "ya_existentes": ya_existentes,
+    }
+
+
+# ============================================================================
+# C. ETAPA 2 — NOTA DE MODIFICACIÓN PRESUPUESTAL + VERIFICACIÓN
+# ============================================================================
+
+def _extraer_nro_nota_de_fila(texto_fila: str) -> str:
+    # Priorizar secuencia de 10 dígitos (ej. 0000001998)
+    m10 = re.search(r"\b(\d{10})\b", texto_fila)
+    if m10:
+        return m10.group(1)
+    # Fallback: primer número de 4 a 9 dígitos que no sea el año fiscal ni fecha dd/mm/yyyy
+    for m in re.finditer(r"(?<![/\d])(\d{4,9})(?![/\d])", texto_fila):
+        cand = m.group(1)
+        if cand in ("2024", "2025", "2026", "2027", "2028"):
+            continue
+        return cand
+    return ""
+
+
+def _agregar_partida_en_submodal_etapa2(
+    page: Page,
+    linea: Dict[str, Any],
+    nota: Dict[str, Any],
+    selectores: Dict[str, Any],
+    dry_run: bool,
+) -> bool:
+    """
+    Ejecuta la búsqueda y selección de una partida dentro del submodal de Etapa 2
+    (#btnAgregarGasto -> #cboMetaBusGasto / combos clasificador -> #btnBuscarClasifGasto
+    -> #gridGastoClasificador -> input.checkGasto -> Aceptar).
+    Incluye fallback automático a Etapa 1 en pestaña auxiliar si la partida venía con
+    requiere_etapa1=False y no apareció en #gridGastoClasificador.
+    """
+    cfg = selectores["etapa2_nota_modificacion"]
+    sf = str(linea.get("sec_func") or "").strip().zfill(4)
+    clasif = str(linea.get("clasificador_cod") or "").strip()
+    descomp = descomponer_clasificador(clasif)
+
+    page.locator(cfg["modal_btn_agregar_gasto"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    seleccionar_combo_siaf(page, cfg["submodal_meta"], sf, obligatorio=True)
+
+    for key_combo, key_part in (
+        ("submodal_generica", "generica"),
+        ("submodal_subgenerica", "subgenerica"),
+        ("submodal_subgenerica_det", "subgenerica_det"),
+        ("submodal_especifica", "especifica"),
+        ("submodal_especifica_det", "especifica_det"),
+    ):
+        cands = descomp.get(key_part) or []
+        if cands:
+            seleccionar_combo_siaf(
+                page,
+                cfg[key_combo],
+                cands[0],
+                candidatos_extra=cands[1:],
+                obligatorio=False,
+            )
+
+    page.locator(cfg["submodal_btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["submodal_grid_partidas"], timeout_ms=15000)
+
+    fila_partida = buscar_fila_jqgrid(
+        page,
+        cfg["submodal_grid_partidas"],
+        clasificador_cod=clasif,
+        sec_func=sf,
+    )
+    if fila_partida is None:
+        fila_partida = buscar_fila_jqgrid(
+            page,
+            cfg["submodal_grid_partidas"],
+            clasificador_cod=clasif,
+        )
+
+    used_fallback = False
+    if fila_partida is None and not bool(linea.get("requiere_etapa1")):
+        print(
+            f"  [FALLBACK Etapa 1] La partida Meta {sf} / {clasif} (requiere_etapa1=false) "
+            "no apareció en #gridGastoClasificador. Ejecutando Etapa 1 en pestaña auxiliar..."
+        )
+        aux_page = page.context.new_page()
+        try:
+            ejecutar_etapa1_clasificadores(
+                aux_page,
+                nota,
+                selectores,
+                partidas_objetivo=[{**linea, "requiere_etapa1": True}],
+                dry_run=dry_run,
+            )
+            used_fallback = True
+        finally:
+            try:
+                aux_page.close()
+            except Exception:
+                pass
+
+        if not dry_run:
+            # Reintentar búsqueda en el submodal ya abierto
+            page.locator(cfg["submodal_btn_buscar"]).first.click(timeout=10000)
+            esperar_ajax_y_grid(page, cfg["submodal_grid_partidas"], timeout_ms=15000)
+            fila_partida = buscar_fila_jqgrid(
+                page,
+                cfg["submodal_grid_partidas"],
+                clasificador_cod=clasif,
+                sec_func=sf,
+            ) or buscar_fila_jqgrid(
+                page,
+                cfg["submodal_grid_partidas"],
+                clasificador_cod=clasif,
+            )
+
+    if fila_partida is None:
+        if dry_run and used_fallback:
+            print(
+                f"  [DRY-RUN][Etapa 2] Partida {sf}/{clasif} requirió fallback Etapa 1 "
+                "(no se guardó en dry-run; cerrando submodal)."
+            )
+            confirmar_dialogo_visible(page, "Cancelar", timeout_ms=4000, obligatorio=False, selectores=selectores)
+            return True
+        raise RuntimeError(
+            f"[Etapa 2] No se encontró la partida Meta {sf} / {clasif} en {cfg['submodal_grid_partidas']}."
+        )
+
+    chk = fila_partida.locator(cfg["submodal_checkbox"]).first
+    chk.scroll_into_view_if_needed(timeout=3000)
+    chk.check(timeout=5000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=8000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_gasto"], timeout_ms=12000)
+    return used_fallback
+
+
+def ejecutar_etapa2_nota_modificacion(
+    page: Page,
+    nota: Dict[str, Any],
+    selectores: Dict[str, Any],
+    dry_run: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Etapa 2: Nota de Modificación Presupuestal (notaModificacionUE) + Verificación obligatoria.
+    Retorna (nro_nota_siaf, detalle_etapa2).
+    """
+    cfg = selectores["etapa2_nota_modificacion"]
+    anio = str(nota.get("anio") or datetime.datetime.now().year)
+    entidad = str(nota.get("entidad") or selectores.get("entidad_default") or "301281").strip()
+    mes = str(nota.get("mes") or datetime.datetime.now().strftime("%m")).zfill(2)
+    fecha = str(nota.get("fecha") or datetime.datetime.now().strftime("%d/%m/%Y")).strip()
+    tipo_mod = str(nota.get("tipo_modificacion") or "003").strip()
+    rubro_cod = str(nota.get("rubro_cod") or "").strip()
+    justificacion = str(nota.get("justificacion") or "").strip().upper()
+    detalle = nota.get("detalle_gasto") or []
+
+    print(
+        f"  [Etapa 2] Abriendo notaModificacionUE | Tipo {tipo_mod} | Mes {mes} | "
+        f"Rubro {rubro_cod} ({len(detalle)} partidas)..."
+    )
+
+    navegar_por_menu_siaf(
+        page, "Nota de Modificación Presupuestal", cfg.get("url_directa", ""), selectores=selectores
+    )
+    seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
+
+    btn_nuevo = asegurar_btn_nuevo_habilitado(
+        page, cfg, selectores, anio=anio, entidad=entidad, nombre_etapa="Etapa 2"
+    )
+    btn_nuevo.click(timeout=10000)
+    esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    # Completar cabecera del modal
+    seleccionar_combo_siaf(page, cfg["modal_tipo"], tipo_mod, obligatorio=True)
+    seleccionar_combo_siaf(page, cfg["modal_rubro"], rubro_cod, obligatorio=True)
+    seleccionar_combo_siaf(page, cfg["modal_mes"], mes, obligatorio=True)
+
+    llenar_fecha_datepicker(page, cfg["modal_fecha"], fecha)
+
+    just_loc = page.locator(cfg["modal_justificacion"]).first
+    just_loc.wait_for(state="visible", timeout=6000)
+    just_loc.fill(justificacion)
+
+    fallbacks_ejecutados: List[str] = []
+    # Agregar partidas desde submodal
+    for linea in detalle:
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        used_fb = _agregar_partida_en_submodal_etapa2(page, linea, nota, selectores, dry_run=dry_run)
+        if used_fb:
+            fallbacks_ejecutados.append(f"{sf}:{clasif}")
+
+    # Ingresar montos de anulación y crédito en #gridGasto
+    partidas_llenadas: List[Dict[str, Any]] = []
+    for linea in detalle:
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        anulacion = float(linea.get("anulacion") or 0)
+        credito = float(linea.get("credito") or 0)
+
+        fila_gasto = buscar_fila_jqgrid(
+            page,
+            cfg["grid_gasto"],
+            clasificador_cod=clasif,
+            sec_func=sf,
+        )
+        if fila_gasto is None:
+            if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
+                continue
+            raise RuntimeError(
+                f"[Etapa 2] No se ubicó la fila Meta {sf} / {clasif} en {cfg['grid_gasto']}."
+            )
+
+        if anulacion > 0:
+            inp_a = fila_gasto.locator(cfg["input_anulacion"]).first
+            inp_a.scroll_into_view_if_needed(timeout=3000)
+            inp_a.fill(str(int(round(anulacion))))
+            inp_a.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+
+        if credito > 0:
+            inp_c = fila_gasto.locator(cfg["input_credito"]).first
+            inp_c.scroll_into_view_if_needed(timeout=3000)
+            inp_c.fill(str(int(round(credito))))
+            inp_c.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+
+        partidas_llenadas.append(
+            {
+                "sec_func": sf,
+                "clasificador_cod": clasif,
+                "anulacion": int(round(anulacion)),
+                "credito": int(round(credito)),
+            }
+        )
+
+    if dry_run:
+        print("\n  [DRY-RUN][Etapa 2] Formulario y grilla #gridGasto validados correctamente:")
+        print(f"    Cabecera: Año={anio} | Entidad={entidad} | Tipo={tipo_mod} | Rubro={rubro_cod} | Mes={mes} | Fecha={fecha}")
+        print(f"    Justificación: {justificacion}")
+        for p_item in partidas_llenadas:
+            print(
+                f"    - Meta {p_item['sec_func']} | {p_item['clasificador_cod']} | "
+                f"Anulación: {p_item['anulacion']} | Crédito: {p_item['credito']}"
+            )
+        print("  [DRY-RUN][Etapa 2] Detenido justo antes de #btnGuardarNotaModificatoria (Grabar) y Verificación.\n")
+        return "", {
+            "dry_run": True,
+            "partidas_llenadas": partidas_llenadas,
+            "fallbacks_etapa1": fallbacks_ejecutados,
+        }
+
+    # Modo normal: Grabar nota y confirmar diálogos visibles
+    page.locator(cfg["btn_grabar_nota"]).first.click(timeout=10000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=False, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    # Paso obligatorio de Verificación en la pantalla principal
+    print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE) para Verificación...")
+    seleccionar_combo_siaf(page, cfg["mes_filtro"], mes, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["tipo_filtro"], tipo_mod, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["estado_filtro"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_nota = _ubicar_nota_reciente_en_grid(page, cfg["grid_notas"], justificacion, estado_esperado="PENDIENTE")
+    if fila_nota is None:
+        raise RuntimeError(
+            "[Etapa 2] No se ubicó la nota recién creada (PENDIENTE) en #gridNotaModificatoria."
+        )
+
+    texto_fila = fila_nota.inner_text(timeout=2000)
+    nro_nota = _extraer_nro_nota_de_fila(texto_fila)
+    if not nro_nota:
+        raise RuntimeError(
+            f"[Etapa 2] No se pudo extraer el N° Nota de la fila en #gridNotaModificatoria: {texto_fila}"
+        )
+
+    print(f"  [OK][Etapa 2] Nota creada con N° {nro_nota}. Ejecutando Verificación obligatoria...")
+    click_icono_accion_en_fila(
+        fila_nota,
+        palabras_clave=["verif", "confirm", "visto", "check", "aceptar", "ok", "enviar", "aprob"],
+        etiqueta_debug=f"Etapa 2 — Verificar Nota {nro_nota}",
+    )
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    # Confirmar paso a VERIFICADO (PENDIENTE)
+    seleccionar_combo_siaf(page, cfg["estado_filtro"], "V", candidatos_extra=["VERIFICADO", "TODOS", ""], obligatorio=False)
+    if page.locator(cfg["sec_nota_filtro"]).count() > 0:
+        page.locator(cfg["sec_nota_filtro"]).first.fill(nro_nota)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_verif = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota)
+    if fila_verif is None:
+        fila_verif = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=str(int(nro_nota)) if nro_nota.isdigit() else nro_nota)
+    verif_txt = fila_verif.inner_text(timeout=1500) if fila_verif is not None else ""
+    if "VERIFICADO" not in verif_txt.upper():
+        raise RuntimeError(
+            f"[Etapa 2] La Nota N° {nro_nota} no confirmó transición a estado VERIFICADO (fila='{verif_txt}')."
+        )
+
+    print(f"  [OK][Etapa 2] Nota N° {nro_nota} verificada correctamente (VERIFICADO).")
+    return nro_nota, {
+        "dry_run": False,
+        "nro_nota_siaf": nro_nota,
+        "estado_post_etapa2": "VERIFICADO",
+        "partidas_llenadas": partidas_llenadas,
+        "fallbacks_etapa1": fallbacks_ejecutados,
+    }
+
+
+def _ubicar_nota_reciente_en_grid(
+    page: Page,
+    grid_selector: str,
+    justificacion: str,
+    estado_esperado: str = "PENDIENTE",
+) -> Optional[Locator]:
+    rows = obtener_filas_jqgrid(page, grid_selector)
+    total = rows.count()
+    candidatas: List[Tuple[int, int, Locator]] = []
+    just_snippet = (justificacion or "").strip().upper()[:28]
+
+    for idx in range(total):
+        row = rows.nth(idx)
+        try:
+            txt = row.inner_text(timeout=1000)
+        except Exception:
+            continue
+        up = txt.upper()
+        if estado_esperado and estado_esperado.upper() not in up:
+            continue
+        nro = _extraer_nro_nota_de_fila(txt)
+        nro_num = int(nro) if nro.isdigit() else idx
+        match_just = 1 if (just_snippet and just_snippet in up) else 0
+        candidatas.append((match_just, nro_num, row))
+
+    if not candidatas:
+        return None
+    candidatas.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return candidatas[0][2]
+
+
+# ============================================================================
+# D. ETAPA 3 — APROBACIÓN DE NOTAS (aprobacionNota)
+# ============================================================================
+
+def ejecutar_etapa3_aprobacion(
+    page: Page,
+    nota: Dict[str, Any],
+    nro_nota_siaf: str,
+    selectores: Dict[str, Any],
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Etapa 3: Aprobación de Notas de Modificación Presupuestal (aprobacionNota).
+    """
+    cfg = selectores["etapa3_aprobacion_nota"]
+    anio = str(nota.get("anio") or datetime.datetime.now().year)
+    mes = str(nota.get("mes") or datetime.datetime.now().strftime("%m")).zfill(2)
+    fecha = str(nota.get("fecha") or datetime.datetime.now().strftime("%d/%m/%Y")).strip()
+    tipo_mod = str(nota.get("tipo_modificacion") or "003").strip()
+    pliego = str(nota.get("pliego") or nota.get("entidad") or selectores.get("entidad_default") or "301281").strip()
+    tipo_doc_cod = str(nota.get("tipo_doc_aprobacion") or nota.get("codigo_doc_aprobacion") or "103").strip()
+    nro_doc = str(nota.get("numero_doc_aprobacion") or nro_nota_siaf or "").strip()
+    observacion = str(nota.get("observacion_aprobacion") or "").strip()
+
+    if dry_run and not nro_nota_siaf:
+        print(
+            "  [DRY-RUN][Etapa 3] Validando acceso a aprobacionNota (sin N° Nota grabado en Etapa 2)."
+        )
+        navegar_por_menu_siaf(
+            page,
+            "Aprobación de Notas de Modificación Presupuestal",
+            cfg.get("url_directa", ""),
+            selectores=selectores,
+        )
+        seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
+        seleccionar_combo_siaf(page, cfg["pliego"], pliego, obligatorio=False)
+        seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
+        seleccionar_combo_siaf(page, cfg["tipo_modificacion"], tipo_mod, obligatorio=False)
+        seleccionar_combo_siaf(page, cfg["estado"], "V", candidatos_extra=["VERIFICADO"], obligatorio=False)
+        print(
+            f"  [DRY-RUN][Etapa 3] Filtros validados (Tipo Doc={tipo_doc_cod}, Fecha={fecha}). "
+            "Detenido antes de Aprobar/Grabar."
+        )
+        return {"dry_run": True, "aprobada": False}
+
+    print(f"  [Etapa 3] Aprobando Nota N° {nro_nota_siaf} en aprobacionNota...")
+    navegar_por_menu_siaf(
+        page,
+        "Aprobación de Notas de Modificación Presupuestal",
+        cfg.get("url_directa", ""),
+        selectores=selectores,
+    )
+    seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["pliego"], pliego, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["tipo_modificacion"], tipo_mod, obligatorio=False)
+    page.locator(cfg["txt_nota"]).first.fill(nro_nota_siaf)
+    seleccionar_combo_siaf(page, cfg["estado"], "V", candidatos_extra=["VERIFICADO"], obligatorio=False)
+
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_nota = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota_siaf)
+    if fila_nota is None and nro_nota_siaf.isdigit():
+        fila_nota = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=str(int(nro_nota_siaf)))
+    if fila_nota is None:
+        raise RuntimeError(
+            f"[Etapa 3] No se encontró la Nota N° {nro_nota_siaf} en estado V dentro de {cfg['grid_notas']}."
+        )
+
+    chk = fila_nota.locator(cfg["checkbox_aprobar"]).first
+    chk.scroll_into_view_if_needed(timeout=3000)
+    chk.check(timeout=5000)
+
+    page.locator(cfg["btn_aprobar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    # Modal de documento de aprobación
+    radio_nuevo = page.locator(cfg["modal_radio_doc_nuevo"]).first
+    radio_nuevo.wait_for(state="visible", timeout=8000)
+    radio_nuevo.check(timeout=5000)
+    esperar_ajax_y_grid(page, timeout_ms=6000)
+
+    seleccionar_combo_siaf(page, cfg["modal_tipo_doc"], tipo_doc_cod, obligatorio=True)
+    page.locator(cfg["modal_numero_doc"]).first.fill(nro_doc)
+    llenar_fecha_datepicker(page, cfg["modal_fecha_doc"], fecha)
+    if observacion and page.locator(cfg["modal_observacion"]).count() > 0:
+        page.locator(cfg["modal_observacion"]).first.fill(observacion)
+
+    if dry_run:
+        print(
+            f"  [DRY-RUN][Etapa 3] Modal de aprobación completado (Doc={tipo_doc_cod} N° {nro_doc}, Fecha={fecha}). "
+            "Detenido antes de #btnGrabar."
+        )
+        return {"dry_run": True, "aprobada": False}
+
+    page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    # Verificar transición a APROBADO
+    seleccionar_combo_siaf(page, cfg["estado"], "A", candidatos_extra=["APROBADO", "TODOS", ""], obligatorio=False)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_aprob = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota_siaf)
+    if fila_aprob is None and nro_nota_siaf.isdigit():
+        fila_aprob = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=str(int(nro_nota_siaf)))
+    aprob_txt = fila_aprob.inner_text(timeout=1500) if fila_aprob is not None else ""
+    if "APROBADO" not in aprob_txt.upper():
+        raise RuntimeError(
+            f"[Etapa 3] La Nota N° {nro_nota_siaf} no confirmó transición a APROBADO (fila='{aprob_txt}')."
+        )
+
+    print(f"  [OK][Etapa 3] Nota N° {nro_nota_siaf} aprobada correctamente (APROBADO).")
+    return {"dry_run": False, "aprobada": True, "tipo_doc": tipo_doc_cod, "nro_doc": nro_doc}
+
+
+# ============================================================================
+# E. ETAPA 4 — PRIORIZACIÓN DE PCA + APROBACIÓN PCA (priorizacionPCA)
+# ============================================================================
+
+def _inferir_generica_nota(nota: Dict[str, Any]) -> str:
+    for linea in nota.get("detalle_gasto") or []:
+        partes = [p for p in re.split(r"[^0-9]+", str(linea.get("clasificador_cod") or "")) if p]
+        if len(partes) >= 2:
+            return f"{partes[0]}.{partes[1]}"
+    return "2.3"
+
+
+def ejecutar_etapa4_priorizacion_pca(
+    page: Page,
+    nota: Dict[str, Any],
+    selectores: Dict[str, Any],
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Etapa 4: Priorización de PCA (priorizacionPCA) + Aprobación PCA obligatoria.
+    """
+    cfg = selectores["etapa4_priorizacion_pca"]
+    anio = str(nota.get("anio") or datetime.datetime.now().year)
+    entidad = str(nota.get("entidad") or selectores.get("entidad_default") or "301281").strip()
+    mes = str(nota.get("mes") or datetime.datetime.now().strftime("%m")).zfill(2)
+    rubro_cod = str(nota.get("rubro_cod") or "").strip()
+    generica_cod = _inferir_generica_nota(nota)
+    detalle = nota.get("detalle_gasto") or []
+
+    print(
+        f"  [Etapa 4] Abriendo priorizacionPCA | Rubro {rubro_cod} | Genérica {generica_cod}..."
+    )
+
+    navegar_por_menu_siaf(page, "Priorizacion", cfg.get("url_directa", ""), selectores=selectores)
+    seleccionar_combo_siaf(page, cfg["anio"], anio, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["entidad"], entidad, obligatorio=False)
+
+    btn_nuevo = asegurar_btn_nuevo_habilitado(
+        page, cfg, selectores, anio=anio, entidad=entidad, nombre_etapa="Etapa 4"
+    )
+    btn_nuevo.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["modal_grid_referencia"], timeout_ms=15000)
+
+    # Ubicar fila en #gridInformacionReferencia correspondiente al Rubro y Genérica
+    fila_ref = buscar_fila_jqgrid(
+        page,
+        cfg["modal_grid_referencia"],
+        clasificador_cod=generica_cod,
+        rubro_cod=rubro_cod,
+    )
+    if fila_ref is None:
+        fila_ref = buscar_fila_jqgrid(
+            page,
+            cfg["modal_grid_referencia"],
+            rubro_cod=rubro_cod,
+            texto_requerido=generica_cod,
+        )
+    if fila_ref is None:
+        fila_ref = buscar_fila_jqgrid(page, cfg["modal_grid_referencia"], rubro_cod=rubro_cod)
+    if fila_ref is None:
+        raise RuntimeError(
+            f"[Etapa 4] No se encontró fila para Rubro {rubro_cod} / Genérica {generica_cod} "
+            f"en {cfg['modal_grid_referencia']}."
+        )
+
+    fila_ref.scroll_into_view_if_needed(timeout=3000)
+    fila_ref.click(timeout=8000)
+    esperar_ajax_y_grid(page, cfg["modal_grid_pca"], timeout_ms=15000)
+
+    # Consolidar incremento (crédito) y disminución (anulación) por clasificador normalizado
+    movs_por_clasif: Dict[str, Dict[str, Any]] = {}
+    for linea in detalle:
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        norm = normalizar_clasificador(clasif)
+        if not norm:
+            continue
+        acc = movs_por_clasif.setdefault(
+            norm, {"clasificador_cod": clasif, "incremento": 0.0, "disminucion": 0.0}
+        )
+        acc["incremento"] += float(linea.get("credito") or 0)
+        acc["disminucion"] += float(linea.get("anulacion") or 0)
+
+    pca_llenadas: List[Dict[str, Any]] = []
+    for norm_cod, datos in movs_por_clasif.items():
+        inc = int(round(datos["incremento"]))
+        dism = int(round(datos["disminucion"]))
+        if inc <= 0 and dism <= 0:
+            continue
+
+        fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
+        if fila_pca is None:
+            raise RuntimeError(
+                f"[Etapa 4] No se ubicó el clasificador {datos['clasificador_cod']} en {cfg['modal_grid_pca']}."
+            )
+
+        if inc > 0:
+            inp_inc = fila_pca.locator(cfg["input_incremento"]).first
+            inp_inc.scroll_into_view_if_needed(timeout=3000)
+            inp_inc.fill(str(inc))
+            inp_inc.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+
+        if dism > 0:
+            inp_dism = fila_pca.locator(cfg["input_disminucion"]).first
+            inp_dism.scroll_into_view_if_needed(timeout=3000)
+            inp_dism.fill(str(dism))
+            inp_dism.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+
+        pca_llenadas.append(
+            {
+                "clasificador_cod": datos["clasificador_cod"],
+                "incremento": inc,
+                "disminucion": dism,
+            }
+        )
+
+    if dry_run:
+        print("\n  [DRY-RUN][Etapa 4] Grillas #gridInformacionReferencia y #gridNotaPca validadas:")
+        print(f"    Rubro={rubro_cod} | Genérica={generica_cod}")
+        for p_row in pca_llenadas:
+            print(
+                f"    - {p_row['clasificador_cod']} | Incremento: {p_row['incremento']} | "
+                f"Disminución: {p_row['disminucion']}"
+            )
+        print("  [DRY-RUN][Etapa 4] Detenido justo antes de #btnGuardar y Aprobación PCA.\n")
+        return {"dry_run": True, "pca_aprobada": False, "lineas_pca": pca_llenadas}
+
+    # Modo normal: Grabar PCA + confirmar (Aceptar -> Aceptar)
+    page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    # Paso obligatorio de Aprobación PCA en #gridNotasPriorizacion
+    print("  [Etapa 4] Buscando nota de Priorización PCA (PENDIENTE) en #gridNotasPriorizacion para Aprobar...")
+    seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
+    seleccionar_combo_siaf(page, cfg["estado"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_pca_pend = _ubicar_nota_reciente_en_grid(page, cfg["grid_notas"], "", estado_esperado="PENDIENTE")
+    if fila_pca_pend is None:
+        raise RuntimeError(
+            f"[Etapa 4] No se encontró la nota PCA recién creada en estado PENDIENTE dentro de {cfg['grid_notas']}."
+        )
+
+    pca_row_txt = fila_pca_pend.inner_text(timeout=1500)
+    nro_nota_pca = _extraer_nro_nota_de_fila(pca_row_txt)
+
+    click_icono_accion_en_fila(
+        fila_pca_pend,
+        palabras_clave=["aprob", "confirm", "verif", "check", "ok", "visto"],
+        etiqueta_debug=f"Etapa 4 — Aprobar Priorización PCA {nro_nota_pca}",
+    )
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    # Confirmar estado APROBADO
+    seleccionar_combo_siaf(page, cfg["estado"], "A", candidatos_extra=["APROBADO", "TODOS", ""], obligatorio=False)
+    if nro_nota_pca and page.locator(cfg["sec_nota"]).count() > 0:
+        page.locator(cfg["sec_nota"]).first.fill(nro_nota_pca)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+
+    fila_pca_aprob = (
+        buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota_pca)
+        if nro_nota_pca
+        else _ubicar_nota_reciente_en_grid(page, cfg["grid_notas"], "", estado_esperado="APROBADO")
+    )
+    aprob_txt = fila_pca_aprob.inner_text(timeout=1500) if fila_pca_aprob is not None else ""
+    if "APROBADO" not in aprob_txt.upper():
+        raise RuntimeError(
+            f"[Etapa 4] La Priorización PCA {nro_nota_pca} no confirmó estado APROBADO (fila='{aprob_txt}')."
+        )
+
+    print(f"  [OK][Etapa 4] Priorización PCA {nro_nota_pca} aprobada correctamente (APROBADO).")
+    return {
+        "dry_run": False,
+        "pca_aprobada": True,
+        "nro_nota_pca": nro_nota_pca,
+        "lineas_pca": pca_llenadas,
+    }
+
+
+# ============================================================================
+# SINCRONIZACIÓN CON GESTOR OPP
+# ============================================================================
+
+def reportar_a_gestor_opp(
+    api_url: str,
+    session_token: str,
+    nota: Dict[str, Any],
+    nro_nota_siaf: str,
+    estado_siaf: str,
+) -> Dict[str, Any]:
+    """
+    Reporta el N° de Nota SIAF y el estado final a Gestor OPP
+    mediante POST autenticado con sessionToken.
+    """
+    if not api_url or not session_token:
+        print("  [Sync] Sin URL API o sessionToken: resultado guardado solo en log local.")
+        return {"enviado": False, "motivo": "sin_token_o_url"}
+
+    if requests is None:
+        print("  [Sync] Librería 'requests' no instalada: resultado guardado solo en log local.")
+        return {"enviado": False, "motivo": "sin_requests"}
+
+    payload = {
+        "action": _API_ACTION_SYNC_NOTA,
+        "sessionToken": session_token,
+        "id": str(nota.get("requerimiento_id") or "").strip(),
+        "nro_nota_siaf": nro_nota_siaf,
+        _API_FIELD_ESTADO_SIAF: estado_siaf,
+        "tipo_modificacion": str(nota.get("tipo_modificacion") or "003").strip(),
+    }
+
+    print(f"  [Sync] Actualizando Gestor OPP ({payload['id']} -> {estado_siaf}, N° {nro_nota_siaf})...")
+    try:
+        resp = requests.post(
+            api_url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            timeout=30,
+            allow_redirects=True,
+        )
+        data = resp.json()
+        if data.get("ok"):
+            print("  [OK] Gestor OPP actualizado correctamente.")
+            return {"enviado": True, "ok": True}
+        err_msg = str(data.get("error") or "Error desconocido en Gestor OPP")
+        print(f"  [AVISO] Gestor OPP respondió con error: {err_msg}")
+        return {"enviado": True, "ok": False, "error": err_msg}
+    except Exception as exc:
+        print(f"  [AVISO] No se pudo comunicar con Gestor OPP: {exc}")
+        return {"enviado": False, "ok": False, "error": str(exc)}
+
+
+# ============================================================================
+# ORQUESTADOR FLUJO 1: NOTAS DE MODIFICACIÓN (ETAPAS 1-4)
+# ============================================================================
+
+def ejecutar_flujo_notas(
+    selectores: Dict[str, Any],
+    dry_run: bool = False,
+    forzar_etapa1: bool = False,
+    lote_cli: Optional[str] = None,
+) -> None:
+    modo_txt = " [MODO --dry-run (SOLO SIMULACIÓN)]" if dry_run else ""
+    et1_txt = " [--forzar-etapa1]" if forzar_etapa1 else ""
+    print(f"\n--- OPCIÓN 1: REGISTRAR NOTAS DE MODIFICACIÓN PRESUPUESTARIA (TIPO 003){modo_txt}{et1_txt} ---")
+
+    if lote_cli:
+        ruta_lote = Path(lote_cli).expanduser()
+    else:
+        ruta_auto = buscar_lote_mas_reciente()
+        if ruta_auto:
+            print(f"Lote detectado automáticamente: {ruta_auto}")
+            otra = input("Presione ENTER para usar este lote o pegue otra ruta .json: ").strip().strip('"')
+            ruta_lote = Path(otra) if otra else ruta_auto
+        else:
+            print("No se encontró lote_notas_siaf*.json en datos/cola_notas/ ni en Descargas.")
+            ruta_manual = input(
+                "Pegue la ruta completa del archivo lote_notas_siaf.json (o ENTER para volver): "
+            ).strip().strip('"')
+            if not ruta_manual:
+                return
+            ruta_lote = Path(ruta_manual)
+
+    if not ruta_lote.exists():
+        print(f"[ERROR] El archivo no existe: {ruta_lote}")
+        return
+
+    api_url, target_url, notas = cargar_lote_notas(ruta_lote)
+    if not notas:
+        print("[ERROR] El archivo JSON no contiene notas válidas en el campo 'notas'.")
+        return
+
+    print(f"\n[OK] Lote cargado: {len(notas)} nota(s) por rubro listas para procesar.")
+    for idx, n in enumerate(notas, start=1):
+        det = n.get("detalle_gasto") or []
+        req_e1 = sum(1 for d in det if bool(d.get("requiere_etapa1")))
+        print(
+            f"  {idx}. {n.get('numero_requerimiento', 'S/N')} | Rubro {n.get('rubro_cod', '?')} | "
+            f"Mes {n.get('mes', '?')} | S/ {float(n.get('monto_total') or 0):,.2f} "
+            f"({len(det)} partidas; requiere_etapa1={req_e1})"
+        )
+
+    session_token = ""
+    if not dry_run:
+        if api_url:
+            print(f"\nAPI Gestor OPP detectada: {api_url[:75]}...")
+        else:
+            api_url = input("\nURL API de Gestor OPP (opcional, ENTER para solo log local): ").strip()
+
+        session_token = input(
+            "Pegue el token de sesión copiado desde Gestor OPP (opcional, ENTER para solo log local): "
+        ).strip()
+    else:
+        print("\n[DRY-RUN] No se grabará ninguna nota ni se enviará actualización a Gestor OPP.")
+
+    if sync_playwright is None:
+        print("[ERROR] Playwright no está instalado. Ejecute iniciar_gestor_opp.bat.")
+        return
+
+    resultados: List[Dict[str, Any]] = []
+    ts_lote = timestamp_slug()
+    log_path = WORK_DIRS["logs"] / f"resultado_notas_{ts_lote}.json"
+
+    with sync_playwright() as pw:
+        browser = lanzar_navegador_siaf(pw, headless=False)
+        context = browser.new_context(accept_downloads=True)
+        page = context.new_page()
+
+        print(f"\nAbriendo SIAF Web: {target_url}")
+        page.goto(target_url, wait_until="domcontentloaded")
+        print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
+        input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para continuar... ")
+
+        asegurar_modulo_pliego(page, selectores)
+
+        for idx, nota in enumerate(notas, start=1):
+            req_code = str(nota.get("numero_requerimiento") or nota.get("requerimiento_id") or f"nota_{idx}")
+            rubro_cod = str(nota.get("rubro_cod") or "")
+            print(f"\n[{idx}/{len(notas)}] Procesando {req_code} (Rubro {rubro_cod})...")
+
+            registro: Dict[str, Any] = {
+                "indice": idx,
+                "dry_run": dry_run,
+                "forzar_etapa1": forzar_etapa1,
+                "requerimiento_id": nota.get("requerimiento_id", ""),
+                "numero_requerimiento": req_code,
+                "rubro_cod": rubro_cod,
+                "monto_total": nota.get("monto_total", 0),
+                "nro_nota_siaf": "",
+                "estado_siaf": "DRY_RUN" if dry_run else "ERROR",
+                "etapa1": {},
+                "etapa2": {},
+                "etapa3": {},
+                "etapa4": {},
+                "api_sync": {},
+                "error": "",
+                "screenshot_error": "",
+                "procesado_at": datetime.datetime.now().isoformat(),
+            }
+
+            try:
+                # Etapa 1 condicional
+                registro["etapa1"] = ejecutar_etapa1_clasificadores(
+                    page, nota, selectores, forzar_etapa1=forzar_etapa1, dry_run=dry_run
+                )
+
+                # Etapa 2: Nota 003 + Verificación
+                nro_nota, info_e2 = ejecutar_etapa2_nota_modificacion(
+                    page, nota, selectores, dry_run=dry_run
+                )
+                registro["nro_nota_siaf"] = nro_nota
+                registro["etapa2"] = info_e2
+
+                if dry_run:
+                    registro["etapa3"] = ejecutar_etapa3_aprobacion(
+                        page, nota, nro_nota, selectores, dry_run=True
+                    )
+                    registro["etapa4"] = ejecutar_etapa4_priorizacion_pca(
+                        page, nota, selectores, dry_run=True
+                    )
+                    registro["estado_siaf"] = "DRY_RUN_OK"
+                else:
+                    estado_final = "APROBADO_SIAF"
+                    try:
+                        registro["etapa3"] = ejecutar_etapa3_aprobacion(
+                            page, nota, nro_nota, selectores, dry_run=False
+                        )
+                        registro["etapa4"] = ejecutar_etapa4_priorizacion_pca(
+                            page, nota, selectores, dry_run=False
+                        )
+                    except Exception as exc_post:
+                        estado_final = "REGISTRADO_SIAF"
+                        registro["error"] = f"Registrada y verificada N° {nro_nota}, pendiente aprobación/PCA: {exc_post}"
+                        shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}_post.png"
+                        try:
+                            page.screenshot(path=str(shot), full_page=True)
+                            registro["screenshot_error"] = str(shot)
+                        except Exception:
+                            pass
+                        print(f"  [AVISO] {registro['error']}")
+
+                    registro["estado_siaf"] = estado_final
+                    registro["api_sync"] = reportar_a_gestor_opp(
+                        api_url, session_token, nota, nro_nota, estado_final
+                    )
+            except Exception as exc:
+                registro["error"] = str(exc)
+                shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}.png"
+                try:
+                    page.screenshot(path=str(shot), full_page=True)
+                    registro["screenshot_error"] = str(shot)
+                except Exception:
+                    pass
+                print(f"  [ERROR] Falló {req_code}: {exc}")
+                print(f"  [LOG] Captura guardada en: {shot}")
+
+                resultados.append(registro)
+                _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
+
+                if idx < len(notas):
+                    seguir = input("  ¿Desea continuar con la siguiente nota del lote? [S/n]: ").strip().lower()
+                    if seguir == "n":
+                        break
+                continue
+
+            resultados.append(registro)
+            _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
+
+        input("\nProceso de notas concluido. Presione ENTER para cerrar el navegador... ")
+        browser.close()
+
+    _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
+    print(f"\n[OK] Resumen guardado en: {log_path}")
+
+
+# ============================================================================
+# FLUJO 2: DESCARGA AUTOMÁTICA DE REPORTES SIAF
+# ============================================================================
+
+def _click_primero_generico(page: Page, candidatos: List[str], timeout_ms: int = 8000, obligatorio: bool = True) -> bool:
+    for sel in candidatos:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.scroll_into_view_if_needed(timeout=3000)
+                loc.click(timeout=timeout_ms)
+                return True
+        except Exception:
+            continue
+    if obligatorio:
+        raise RuntimeError(f"No se encontró elemento visible entre: {candidatos}")
+    return False
+
+
+def descargar_reporte_individual(
+    page: Page,
+    clave_reporte: str,
+    anio: str,
+    mes: str,
+    selectores: Dict[str, Any],
+) -> Dict[str, Any]:
+    reportes_map = selectores.get("reportes_siaf") or DEFAULT_REPORTES_CONFIG
+    cfg = reportes_map.get(clave_reporte) or DEFAULT_REPORTES_CONFIG.get(clave_reporte)
+    if not cfg:
+        raise ValueError(f"Reporte no configurado: {clave_reporte}")
+
+    nombre = cfg.get("nombre", clave_reporte)
+    carpeta_key = cfg.get("carpeta", "gastos")
+    carpeta_destino = WORK_DIRS.get(carpeta_key, BASE_DIR / "datos" / "reportes_siaf" / carpeta_key)
+    carpeta_destino.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n  -> Descargando {nombre} (Ejercicio {anio}{f', Mes {mes}' if mes else ''})...")
+
+    acord_rep = selectores.get("modulo", {}).get("acordeon_reportes", "#ui-accordion-accordion-header-2")
+    if page.locator(acord_rep).count() > 0:
+        try:
+            page.locator(acord_rep).first.click(timeout=4000)
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+    for paso in cfg.get("ruta_menu") or []:
+        _click_primero_generico(page, [paso], timeout_ms=8000, obligatorio=True)
+        esperar_ajax_y_grid(page, timeout_ms=8000)
+
+    for sel_a in cfg.get("filtro_anio") or []:
+        if seleccionar_combo_siaf(page, sel_a, anio, obligatorio=False):
+            break
+    if mes:
+        for sel_m in cfg.get("filtro_mes") or []:
+            if seleccionar_combo_siaf(page, sel_m, mes, obligatorio=False):
+                break
+
+    _click_primero_generico(page, cfg.get("btn_consultar") or [], timeout_ms=5000, obligatorio=False)
+    esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    with page.expect_download(timeout=30000) as download_info:
+        _click_primero_generico(page, cfg.get("btn_exportar") or [], timeout_ms=10000, obligatorio=True)
+
+    download = download_info.value
+    suggested = sanitize_filename(download.suggested_filename or f"{clave_reporte}.xlsx")
+    destino = carpeta_destino / f"{timestamp_slug()}_{suggested}"
+    download.save_as(str(destino))
+    print(f"  [OK] Guardado en: {destino}")
+
+    return {
+        "reporte": clave_reporte,
+        "nombre": nombre,
+        "archivo": str(destino),
+        "estado": "OK",
+        "descargado_at": datetime.datetime.now().isoformat(),
+    }
+
+
+def ejecutar_flujo_reportes(selectores: Dict[str, Any]) -> None:
+    print("\n--- OPCIÓN 2: DESCARGAR REPORTES SIAF ---")
+    print("  0) Descargar TODOS los reportes SIAF")
+    for num, _, label in REPORTES_MENU:
+        print(f"  {num}) {label}")
+    print("  9) Volver al menú principal")
+
+    elec = input("\nSeleccione una opción [0-4 / 9]: ").strip()
+    if elec == "9" or not elec:
+        return
+
+    if elec == "0":
+        seleccionados = [clave for _, clave, _ in REPORTES_MENU]
+    else:
+        mapa = {num: clave for num, clave, _ in REPORTES_MENU}
+        if elec not in mapa:
+            print("[ERROR] Opción no válida.")
+            return
+        seleccionados = [mapa[elec]]
+
+    anio_default = str(datetime.datetime.now().year)
+    anio = input(f"Ejercicio fiscal [{anio_default}]: ").strip() or anio_default
+    mes = input("Mes SIAF (01-12, o ENTER para todos / acumulado): ").strip()
+    if mes and mes.isdigit():
+        mes = mes.zfill(2)
+
+    if sync_playwright is None:
+        print("[ERROR] Playwright no está instalado. Ejecute iniciar_gestor_opp.bat.")
+        return
+
+    resultados: List[Dict[str, Any]] = []
+    log_path = WORK_DIRS["logs"] / f"resultado_reportes_{timestamp_slug()}.json"
+
+    with sync_playwright() as pw:
+        browser = lanzar_navegador_siaf(pw, headless=False)
+        context = browser.new_context(accept_downloads=True)
+        page = context.new_page()
+
+        print(f"\nAbriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+        print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
+        input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para iniciar las descargas... ")
+
+        asegurar_modulo_pliego(page, selectores)
+
+        for clave in seleccionados:
+            try:
+                res = descargar_reporte_individual(page, clave, anio, mes, selectores)
+                resultados.append(res)
+            except Exception as exc:
+                shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(clave)}_{timestamp_slug()}.png"
+                try:
+                    page.screenshot(path=str(shot), full_page=True)
+                except Exception:
+                    pass
+                print(f"  [ERROR] No se pudo descargar {clave}: {exc}")
+                print(f"  [LOG] Captura guardada en: {shot}")
+                resultados.append(
+                    {
+                        "reporte": clave,
+                        "estado": "ERROR",
+                        "error": str(exc),
+                        "screenshot_error": str(shot),
+                        "descargado_at": datetime.datetime.now().isoformat(),
+                    }
+                )
+
+        input("\nDescarga de reportes concluida. Presione ENTER para cerrar el navegador... ")
+        browser.close()
+
+    _guardar_json_log(log_path, {"anio": anio, "mes": mes, "resultados": resultados})
+    print(f"\n[OK] Resumen de reportes guardado en: {log_path}")
+
+
+# ============================================================================
+# FLUJO 3: MODO CALIBRACIÓN DE SELECTORES (--calibrar)
+# ============================================================================
+
+DOM_EXTRACTOR_JS = """() => {
+    const items = [];
+    const nodes = document.querySelectorAll('a, button, input, select, textarea, [role="button"], [role="menuitem"], [role="tab"], table');
+    for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        const visible = rect.width > 0 && rect.height > 0;
+        items.push({
+            tag: el.tagName.toLowerCase(),
+            type: el.getAttribute('type') || '',
+            id: el.id || '',
+            name: el.getAttribute('name') || '',
+            role: el.getAttribute('role') || '',
+            placeholder: el.getAttribute('placeholder') || '',
+            aria_label: el.getAttribute('aria-label') || '',
+            title: el.getAttribute('title') || '',
+            onclick: el.getAttribute('onclick') || '',
+            classes: (typeof el.className === 'string' ? el.className : '').trim().slice(0, 120),
+            text: (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+            visible: visible
+        });
+    }
+    return items;
+}"""
+
+
+def volcar_dom_pantalla(page: Page, nombre_pantalla: str) -> Path:
+    frames = [page.main_frame] + [fr for fr in page.frames if fr != page.main_frame]
+    dump_frames: List[Dict[str, Any]] = []
+    for idx, fr in enumerate(frames):
+        try:
+            controles = fr.evaluate(DOM_EXTRACTOR_JS)
+        except Exception as exc:
+            controles = [{"error": str(exc)}]
+        dump_frames.append(
+            {
+                "frame_index": idx,
+                "frame_name": fr.name,
+                "frame_url": fr.url,
+                "total_controles": len(controles),
+                "controles": controles,
+            }
+        )
+
+    out_path = (
+        WORK_DIRS["logs"]
+        / f"dom_dump_{sanitize_filename(nombre_pantalla)}_{timestamp_slug()}.json"
+    )
+    _guardar_json_log(
+        out_path,
+        {
+            "pantalla": nombre_pantalla,
+            "page_url": page.url,
+            "page_title": page.title(),
+            "captured_at": datetime.datetime.now().isoformat(),
+            "frames": dump_frames,
+        },
+    )
+    return out_path
+
+
+def ejecutar_modo_calibracion(selectores: Dict[str, Any]) -> None:
+    print("\n--- OPCIÓN 3: MODO CALIBRACIÓN DE SELECTORES (--calibrar) ---")
+    if sync_playwright is None:
+        print("[ERROR] Playwright no está instalado. Ejecute iniciar_gestor_opp.bat.")
+        return
+
+    pantallas_sugeridas = [
+        "etapa1_clasificadores_gasto",
+        "etapa2_nota_modificacion",
+        "etapa3_aprobacion_nota",
+        "etapa4_priorizacion_pca",
+        "reporte_gastos",
+        "reporte_ingresos",
+        "reporte_marco_presupuestal",
+        "reporte_ejecucion_ccp",
+    ]
+
+    with sync_playwright() as pw:
+        browser = lanzar_navegador_siaf(pw, headless=False)
+        page = browser.new_page()
+        print(f"Abriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+        print("\n>>> Inicie sesión en SIAF Web y navegue manualmente a cada pantalla.")
+        print("Pantallas sugeridas:", ", ".join(pantallas_sugeridas))
+
+        while True:
+            nombre = input("\nNombre de la pantalla a volcar (o 'salir' para terminar): ").strip()
+            if not nombre or nombre.lower() in ("salir", "exit", "q", "0"):
+                break
+            input(f"  Coloque el navegador en '{nombre}' y presione ENTER para volcar el DOM... ")
+            out_file = volcar_dom_pantalla(page, nombre)
+            print(f"  [OK] Volcado DOM guardado en: {out_file}")
+
+        browser.close()
+
+
+def _guardar_json_log(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+
+
+# ============================================================================
+# MENÚ PRINCIPAL Y CLI
+# ============================================================================
+
+def mostrar_menu_principal(
+    selectores: Dict[str, Any],
+    dry_run: bool = False,
+    forzar_etapa1: bool = False,
+    lote_cli: Optional[str] = None,
+) -> None:
+    while True:
+        print("\n" + "=" * 72)
+        print("  GESTOR OPP — REGISTRO AUTOMÁTICO SIAF (CALIBRADO)")
+        print("=" * 72)
+        print("  1) Registrar Notas de Modificación Presupuestaria (Etapas 1-4)")
+        print("  2) Simular Notas en modo --dry-run (valida grillas sin grabar)")
+        print("  3) Descargar Reportes SIAF (Gastos / Ingresos / Marco / Ejecución CCP)")
+        print("  4) Modo Calibración de Selectores (--calibrar)")
+        print("  0) Salir")
+        print("=" * 72)
+
+        opcion = input("Seleccione una opción [0-4]: ").strip()
+        if opcion == "1":
+            ejecutar_flujo_notas(
+                selectores,
+                dry_run=dry_run,
+                forzar_etapa1=forzar_etapa1,
+                lote_cli=lote_cli,
+            )
+        elif opcion == "2":
+            ejecutar_flujo_notas(
+                selectores,
+                dry_run=True,
+                forzar_etapa1=forzar_etapa1,
+                lote_cli=lote_cli,
+            )
+        elif opcion == "3":
+            ejecutar_flujo_reportes(selectores)
+        elif opcion == "4":
+            ejecutar_modo_calibracion(selectores)
+        elif opcion == "0":
+            print("Hasta pronto.")
+            break
+        else:
+            print("[AVISO] Opción no reconocida. Ingrese 0, 1, 2, 3 o 4.")
+
+
+def main() -> int:
+    asegurar_carpetas()
+    parser = argparse.ArgumentParser(
+        description="Gestor OPP — Aplicativo Local de Registro Automático SIAF"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Llena formularios y valida grillas jqGrid sin pulsar Grabar, Verificar ni Aprobar.",
+    )
+    parser.add_argument(
+        "--forzar-etapa1",
+        action="store_true",
+        help="Fuerza la ejecución de Etapa 1 (Clasificadores de Gasto) aunque requiere_etapa1 sea false.",
+    )
+    parser.add_argument(
+        "--calibrar",
+        action="store_true",
+        help="Inicia directamente el Modo Calibración de Selectores DOM.",
+    )
+    parser.add_argument(
+        "--lote",
+        type=str,
+        default="",
+        help="Ruta directa al archivo lote_notas_siaf.json (ejecuta el flujo de notas directamente).",
+    )
+    args = parser.parse_args()
+
+    try:
+        selectores = cargar_selectores()
+    except Exception as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+
+    if args.calibrar:
+        ejecutar_modo_calibracion(selectores)
+        return 0
+
+    if args.lote or args.dry_run or args.forzar_etapa1:
+        ejecutar_flujo_notas(
+            selectores,
+            dry_run=args.dry_run,
+            forzar_etapa1=args.forzar_etapa1,
+            lote_cli=args.lote or None,
+        )
+        return 0
+
+    mostrar_menu_principal(selectores)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
