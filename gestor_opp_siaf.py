@@ -2434,6 +2434,347 @@ def _inferir_generica_nota(nota: Dict[str, Any]) -> str:
     return "2.3"
 
 
+def _formatear_monto_pca(valor: float) -> str:
+    """Formatea un monto numérico positivo para los inputs de #gridNotaPca."""
+    val = abs(float(valor or 0.0))
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}"
+
+
+def _verificar_alerta_error_siaf_etapa4(
+    page: Page,
+    contexto: str = "Etapa 4",
+    solo_error_explicito: bool = False,
+) -> None:
+    """
+    Detecta de inmediato cualquier diálogo visible div.ui-dialog:visible de Error o
+    validación de SIAF (excluyendo el modal principal que contiene #gridNotaPca /
+    #gridInformacionReferencia) y lanza RuntimeError con el mensaje exacto para
+    evitar timeouts innecesarios por .ui-widget-overlay.
+    """
+    try:
+        alerta = page.evaluate(
+            """(soloErrorExplicito) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                        return false;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+
+                const dlgs = Array.from(document.querySelectorAll('div.ui-dialog')).filter(isVisible);
+                for (let i = dlgs.length - 1; i >= 0; i--) {
+                    const dlg = dlgs[i];
+                    // Ignorar el modal contenedor de Priorización PCA
+                    if (dlg.querySelector('#gridNotaPca, #gridInformacionReferencia, #btnGuardar')) {
+                        continue;
+                    }
+                    const titleEl = dlg.querySelector('.ui-dialog-title');
+                    const contentEl = dlg.querySelector('.ui-dialog-content');
+                    const title = String(titleEl ? (titleEl.innerText || titleEl.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+                    const body = String(contentEl ? (contentEl.innerText || contentEl.textContent || '') : (dlg.innerText || '')).replace(/\\s+/g, ' ').trim();
+                    const titleNorm = title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                    const bodyNorm = body.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+
+                    const isErrorTitle = /(error|alerta|advertencia|validac|aviso|atencion)/.test(titleNorm);
+                    const isErrorBody = /(mayor al saldo|marco presupuestal|priorizacion total|no puede|excede|insuficiente|invalido|supera|negativo|obligatorio|error|debe ser|no cuenta con saldo|saldo insuficiente)/.test(bodyNorm);
+
+                    if (isErrorTitle || isErrorBody || (!soloErrorExplicito && (title || body))) {
+                        return { title: title || 'Alerta SIAF', body: body || title || 'Error de validación en SIAF.' };
+                    }
+                }
+                return null;
+            }""",
+            solo_error_explicito,
+        )
+    except Exception:
+        return
+
+    if alerta:
+        titulo = str(alerta.get("title") or "Error").strip()
+        mensaje = str(alerta.get("body") or "").strip()
+        detalle_msg = f"{titulo}: {mensaje}" if mensaje and mensaje.lower() != titulo.lower() else (mensaje or titulo)
+        print(f"  [ERROR][{contexto}] Diálogo de validación SIAF detectado: {detalle_msg}")
+        raise RuntimeError(f"[{contexto}] SIAF rechazó la operación — {detalle_msg}")
+
+
+def _inspeccionar_filas_grid_nota_pca(
+    page: Page,
+    grid_selector: str,
+) -> Dict[str, Any]:
+    """
+    Inspecciona #gridNotaPca usando los encabezados th[id] / aria-describedby de
+    #gbox_gridNotaPca para ubicar dinámicamente la columna 'PIM - Priorizado' y leer
+    todas las filas con sus valores numéricos reales (incluyendo negativos).
+    """
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+
+    return page.evaluate(
+        """({ gridSelector, gboxSel }) => {
+            const normText = (s) =>
+                String(s || '')
+                    .normalize('NFD')
+                    .replace(/[\\u0300-\\u036f]/g, '')
+                    .replace(/\\s+/g, ' ')
+                    .trim()
+                    .toLowerCase();
+
+            const onlyDigits = (s) => String(s || '').replace(/[^0-9]/g, '');
+
+            const parseSiafNumber = (raw) => {
+                let s = String(raw || '').trim();
+                if (!s) return null;
+                let neg = false;
+                if (s.startsWith('(') && s.endsWith(')')) {
+                    neg = true;
+                    s = s.slice(1, -1).trim();
+                }
+                s = s.replace(/[\\u2212\\u2013\\u2014]/g, '-');
+                s = s.replace(/S\\//gi, '').replace(/[\\s\\u00A0]/g, '');
+                if (s.startsWith('-')) {
+                    neg = true;
+                    s = s.slice(1);
+                } else if (s.endsWith('-')) {
+                    neg = true;
+                    s = s.slice(0, -1);
+                }
+                if (!s || !/[0-9]/.test(s)) return null;
+
+                const hasComma = s.includes(',');
+                const hasDot = s.includes('.');
+                if (hasComma && hasDot) {
+                    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                        s = s.replace(/\\./g, '').replace(',', '.');
+                    } else {
+                        s = s.replace(/,/g, '');
+                    }
+                } else if (hasComma) {
+                    const parts = s.split(',');
+                    if (parts.length === 2 && parts[1].length <= 2) {
+                        s = parts[0] + '.' + parts[1];
+                    } else {
+                        s = s.replace(/,/g, '');
+                    }
+                }
+                const num = parseFloat(s);
+                if (!Number.isFinite(num)) return null;
+                return neg ? -Math.abs(num) : num;
+            };
+
+            const table = document.querySelector(gridSelector);
+            if (!table) {
+                return { pimColHeader: '', pimColId: '', pimColIdx: -1, rows: [] };
+            }
+
+            // 1) Ubicar dinámicamente la columna 'PIM - Priorizado' mediante th[id] en #gbox_gridNotaPca
+            let pimColId = '';
+            let pimColHeader = '';
+            let pimColIdx = -1;
+            let clasifColId = '';
+            let clasifColIdx = -1;
+
+            const gbox = document.querySelector(gboxSel);
+            const ths = gbox
+                ? Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th[id], .ui-jqgrid-htable thead th'))
+                : [];
+
+            // Deduplicar manteniendo orden del DOM
+            const seenTh = new Set();
+            const uniqueThs = [];
+            for (const th of ths) {
+                if (!seenTh.has(th)) {
+                    seenTh.add(th);
+                    uniqueThs.push(th);
+                }
+            }
+
+            for (let i = 0; i < uniqueThs.length; i++) {
+                const th = uniqueThs[i];
+                const txtNorm = normText(th.textContent || '');
+                const idRaw = String(th.id || '');
+                const idLow = idRaw.toLowerCase();
+
+                const isPimPriorizadoText =
+                    (txtNorm.includes('pim') && (txtNorm.includes('prioriz') || txtNorm.includes('saldo'))) ||
+                    /pim\\s*[-\\u2212]\\s*prioriz/.test(txtNorm);
+                const isPimPriorizadoId =
+                    (idLow.includes('pim') && idLow.includes('prioriz')) ||
+                    idLow.includes('saldopim') ||
+                    idLow.includes('saldo_pim') ||
+                    idLow.includes('diferencia') ||
+                    idLow.includes('saldomarco');
+
+                if (pimColIdx < 0 && (isPimPriorizadoText || isPimPriorizadoId)) {
+                    pimColId = idRaw;
+                    pimColHeader = String(th.textContent || '').replace(/\\s+/g, ' ').trim();
+                    pimColIdx = i;
+                }
+
+                if (
+                    clasifColIdx < 0 &&
+                    (txtNorm.includes('clasif') || txtNorm.includes('especif') || idLow.includes('clasif') || idLow.includes('especif'))
+                ) {
+                    clasifColId = idRaw;
+                    clasifColIdx = i;
+                }
+            }
+
+            let trs = Array.from(table.querySelectorAll('tr.jqgrow'));
+            if (trs.length === 0) {
+                trs = Array.from(table.querySelectorAll('tbody tr:not(.jqgfirstrow)'));
+            }
+
+            const rows = [];
+            for (let rIdx = 0; rIdx < trs.length; rIdx++) {
+                const tr = trs[rIdx];
+                const tds = Array.from(tr.querySelectorAll('td'));
+                let pimCell = null;
+
+                // Prioridad 1: coincidencia exacta por aria-describedby === th.id
+                if (pimColId) {
+                    pimCell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === pimColId) || null;
+                }
+                // Prioridad 2: aria-describedby con patrones de PIM - Priorizado
+                if (!pimCell) {
+                    pimCell =
+                        tds.find((td) => {
+                            const desc = String(td.getAttribute('aria-describedby') || '').toLowerCase();
+                            return (
+                                (desc.includes('pim') && desc.includes('prioriz')) ||
+                                desc.includes('saldopim') ||
+                                desc.includes('saldo_pim') ||
+                                desc.includes('diferencia') ||
+                                desc.includes('saldomarco')
+                            );
+                        }) || null;
+                }
+                // Prioridad 3: índice del th detectado dinámicamente
+                if (!pimCell && pimColIdx >= 0 && pimColIdx < tds.length) {
+                    pimCell = tds[pimColIdx];
+                }
+
+                const pimRaw = pimCell ? String(pimCell.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                const pimVal = parseSiafNumber(pimRaw);
+
+                let clasifCell = null;
+                if (clasifColId) {
+                    clasifCell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === clasifColId) || null;
+                }
+                if (!clasifCell && clasifColIdx >= 0 && clasifColIdx < tds.length) {
+                    clasifCell = tds[clasifColIdx];
+                }
+
+                const rowText = String(tr.innerText || tr.textContent || '').replace(/\\s+/g, ' ').trim();
+                const clasifText = clasifCell
+                    ? String(clasifCell.textContent || '').replace(/\\s+/g, ' ').trim()
+                    : rowText;
+
+                const inpDism = tr.querySelector("input[name='disminucion']");
+                const inpInc = tr.querySelector("input[name='incremento']");
+
+                rows.push({
+                    rowIndex: rIdx,
+                    rowId: String(tr.id || ''),
+                    rowText: rowText.slice(0, 180),
+                    clasifText: clasifText.slice(0, 120),
+                    clasifDigits: onlyDigits(clasifText) || onlyDigits(rowText),
+                    rowDigits: onlyDigits(rowText),
+                    pimRaw,
+                    pimVal,
+                    hasDisminucion: Boolean(inpDism),
+                    hasIncremento: Boolean(inpInc),
+                    disminucionVal: inpDism ? String(inpDism.value || '').trim() : '',
+                    incrementoVal: inpInc ? String(inpInc.value || '').trim() : '',
+                });
+            }
+
+            return { pimColHeader, pimColId, pimColIdx, rows };
+        }""",
+        {"gridSelector": grid_selector, "gboxSel": gbox_sel},
+    )
+
+
+def _localizar_fila_grid_nota_pca(
+    page: Page,
+    grid_selector: str,
+    row_id: str,
+    row_index: int,
+) -> Locator:
+    """Ubica de forma estable una fila de #gridNotaPca por tr[id] o por índice."""
+    if row_id:
+        safe_id = row_id.replace("\\", "\\\\").replace("'", "\\'")
+        loc = page.locator(f"{grid_selector} tr[id='{safe_id}']").first
+        if loc.count() > 0:
+            return loc
+    return obtener_filas_jqgrid(page, grid_selector).nth(row_index)
+
+
+def _ingresar_monto_grid_pca(
+    page: Page,
+    fila_loc: Locator,
+    input_selector: str,
+    monto_str: str,
+    etiqueta: str,
+) -> None:
+    """
+    Ingresa un monto en input[name='disminucion'] o input[name='incremento'], dispara
+    Tab/blur para que SIAF recalcule totales y saldos PCA, y verifica inmediatamente
+    si apareció una alerta/error modal de SIAF.
+    """
+    inp = fila_loc.locator(input_selector).first
+    inp.scroll_into_view_if_needed(timeout=3000)
+    inp.click(timeout=5000)
+    inp.fill(monto_str)
+    try:
+        inp.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
+        )
+    except Exception:
+        pass
+
+    try:
+        inp.press("Tab", timeout=3000)
+    except Exception:
+        try:
+            inp.evaluate("el => el.blur()")
+        except Exception:
+            pass
+
+    try:
+        inp.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                if (window.jQuery) {
+                    window.jQuery(el).trigger('change').trigger('blur');
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+    # Esperar breve recálculo de totales / AJAX en SIAF
+    page.wait_for_timeout(300)
+    try:
+        page.wait_for_function(
+            "() => !window.jQuery || window.jQuery.active === 0",
+            timeout=3000,
+        )
+    except Exception:
+        pass
+    page.wait_for_timeout(150)
+
+    # Detección inmediata de alertas SIAF tras ingresar el monto
+    _verificar_alerta_error_siaf_etapa4(page, contexto=etiqueta, solo_error_explicito=False)
+
+
 def ejecutar_etapa4_priorizacion_pca(
     page: Page,
     nota: Dict[str, Any],
@@ -2442,6 +2783,10 @@ def ejecutar_etapa4_priorizacion_pca(
 ) -> Dict[str, Any]:
     """
     Etapa 4: Priorización de PCA (priorizacionPCA) + Aprobación PCA obligatoria.
+    Orden estricto en #gridNotaPca para evitar 'Priorización total es mayor al saldo del marco presupuestal':
+      - Fase 1: Registrar primero TODOS los valores negativos (< 0) de 'PIM - Priorizado' en Disminución
+                (y cualquier disminución adicional de la nota que aún no figure como negativa).
+      - Fase 2: Registrar después los Incrementos correspondientes a los créditos de la nota.
     """
     cfg = selectores["etapa4_priorizacion_pca"]
     anio = str(nota.get("anio") or datetime.datetime.now().year)
@@ -2504,53 +2849,187 @@ def ejecutar_etapa4_priorizacion_pca(
         acc["incremento"] += float(linea.get("credito") or 0)
         acc["disminucion"] += float(linea.get("anulacion") or 0)
 
+    # ------------------------------------------------------------------------
+    # FASE 1 — DISMINUCIONES PRIMERO (todos los negativos de 'PIM - Priorizado')
+    # ------------------------------------------------------------------------
+    inspeccion_f1 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
+    pim_header = inspeccion_f1.get("pimColHeader") or inspeccion_f1.get("pimColId") or "(no detectada)"
+    filas_pca_f1 = inspeccion_f1.get("rows") or []
+    print(
+        f"  [Etapa 4][Fase 1] Columna 'PIM - Priorizado' detectada: '{pim_header}' "
+        f"(id='{inspeccion_f1.get('pimColId') or ''}', filas={len(filas_pca_f1)})."
+    )
+
     pca_llenadas: List[Dict[str, Any]] = []
+    rows_con_disminucion: set = set()
+    clasifs_con_disminucion: List[str] = []
+
+    # 1a) Recorrer TODAS las filas de #gridNotaPca con PIM - Priorizado < 0
+    for r_info in filas_pca_f1:
+        pim_val = r_info.get("pimVal")
+        if pim_val is None or pim_val >= 0:
+            continue
+        if not r_info.get("hasDisminucion"):
+            continue
+
+        monto_abs = abs(float(pim_val))
+        monto_str = _formatear_monto_pca(monto_abs)
+        row_key = r_info.get("rowId") or f"idx:{r_info.get('rowIndex')}"
+        clasif_label = r_info.get("clasifText") or r_info.get("rowText") or row_key
+
+        print(
+            f"  [Etapa 4][Fase 1] Negativo en PIM - Priorizado ({r_info.get('pimRaw')}) "
+            f"para '{clasif_label}' → Disminución={monto_str}"
+        )
+        fila_loc = _localizar_fila_grid_nota_pca(
+            page,
+            cfg["modal_grid_pca"],
+            str(r_info.get("rowId") or ""),
+            int(r_info.get("rowIndex") or 0),
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_loc,
+            cfg["input_disminucion"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 1 Disminución ({clasif_label})",
+        )
+        rows_con_disminucion.add(row_key)
+        clasifs_con_disminucion.append(str(r_info.get("rowDigits") or ""))
+        pca_llenadas.append(
+            {
+                "clasificador_cod": clasif_label,
+                "incremento": 0,
+                "disminucion": int(round(monto_abs)) if abs(monto_abs - round(monto_abs)) < 1e-6 else round(monto_abs, 2),
+                "origen": "PIM_PRIORIZADO_NEGATIVO",
+            }
+        )
+
+    # 1b) Disminuciones adicionales declaradas en la nota que no figuraron aún como negativas
     for norm_cod, datos in movs_por_clasif.items():
-        inc = int(round(datos["incremento"]))
-        dism = int(round(datos["disminucion"]))
-        if inc <= 0 and dism <= 0:
+        dism = float(datos.get("disminucion") or 0.0)
+        if dism <= 0:
+            continue
+        ya_aplicada = any(norm_cod in d_str for d_str in clasifs_con_disminucion if d_str)
+        if ya_aplicada:
+            print(
+                f"  [Etapa 4][Fase 1] Disminución de {datos['clasificador_cod']} ya cubierta por saldo negativo PIM - Priorizado."
+            )
             continue
 
         fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
         if fila_pca is None:
             raise RuntimeError(
-                f"[Etapa 4] No se ubicó el clasificador {datos['clasificador_cod']} en {cfg['modal_grid_pca']}."
+                f"[Etapa 4][Fase 1] No se ubicó el clasificador de disminución {datos['clasificador_cod']} "
+                f"en {cfg['modal_grid_pca']}."
+            )
+        monto_str = _formatear_monto_pca(dism)
+        print(
+            f"  [Etapa 4][Fase 1] Disminución adicional de nota para {datos['clasificador_cod']} → Disminución={monto_str}"
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_pca,
+            cfg["input_disminucion"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 1 Disminución adicional ({datos['clasificador_cod']})",
+        )
+        clasifs_con_disminucion.append(norm_cod)
+        pca_llenadas.append(
+            {
+                "clasificador_cod": datos["clasificador_cod"],
+                "incremento": 0,
+                "disminucion": int(round(dism)) if abs(dism - round(dism)) < 1e-6 else round(dism, 2),
+                "origen": "NOTA_ANULACION",
+            }
+        )
+
+    # ------------------------------------------------------------------------
+    # FASE 2 — INCREMENTOS DESPUÉS (créditos de la nota / PIM - Priorizado > 0)
+    # ------------------------------------------------------------------------
+    inspeccion_f2 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
+    filas_pca_f2 = inspeccion_f2.get("rows") or []
+
+    for norm_cod, datos in movs_por_clasif.items():
+        inc_nota = float(datos.get("incremento") or 0.0)
+        if inc_nota <= 0:
+            continue
+
+        fila_info_match = None
+        for r_info in filas_pca_f2:
+            if norm_cod in str(r_info.get("clasifDigits") or "") or norm_cod in str(r_info.get("rowDigits") or ""):
+                fila_info_match = r_info
+                break
+
+        if fila_info_match is not None:
+            fila_pca = _localizar_fila_grid_nota_pca(
+                page,
+                cfg["modal_grid_pca"],
+                str(fila_info_match.get("rowId") or ""),
+                int(fila_info_match.get("rowIndex") or 0),
+            )
+            pim_pos = fila_info_match.get("pimVal")
+        else:
+            fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
+            pim_pos = None
+
+        if fila_pca is None:
+            raise RuntimeError(
+                f"[Etapa 4][Fase 2] No se ubicó el clasificador de incremento {datos['clasificador_cod']} "
+                f"en {cfg['modal_grid_pca']}."
             )
 
-        if inc > 0:
-            inp_inc = fila_pca.locator(cfg["input_incremento"]).first
-            inp_inc.scroll_into_view_if_needed(timeout=3000)
-            inp_inc.fill(str(inc))
-            inp_inc.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        monto_inc = inc_nota
+        if pim_pos is not None and 0 < float(pim_pos) < inc_nota:
+            print(
+                f"  [AVISO][Etapa 4][Fase 2] Para {datos['clasificador_cod']}, PIM - Priorizado={pim_pos} "
+                f"es menor que crédito={inc_nota}; se ajusta Incremento a {pim_pos} para respetar el saldo de marco."
+            )
+            monto_inc = float(pim_pos)
 
-        if dism > 0:
-            inp_dism = fila_pca.locator(cfg["input_disminucion"]).first
-            inp_dism.scroll_into_view_if_needed(timeout=3000)
-            inp_dism.fill(str(dism))
-            inp_dism.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        monto_str = _formatear_monto_pca(monto_inc)
+        print(
+            f"  [Etapa 4][Fase 2] Incremento para {datos['clasificador_cod']} "
+            f"(PIM - Priorizado={pim_pos if pim_pos is not None else 'N/D'}) → Incremento={monto_str}"
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_pca,
+            cfg["input_incremento"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 2 Incremento ({datos['clasificador_cod']})",
+        )
 
         pca_llenadas.append(
             {
                 "clasificador_cod": datos["clasificador_cod"],
-                "incremento": inc,
-                "disminucion": dism,
+                "incremento": int(round(monto_inc)) if abs(monto_inc - round(monto_inc)) < 1e-6 else round(monto_inc, 2),
+                "disminucion": 0,
+                "origen": "NOTA_CREDITO",
             }
         )
+
+    # Detección inmediata de alertas SIAF antes de pulsar #btnGuardar
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Antes de Guardar", solo_error_explicito=False)
 
     if dry_run:
         print("\n  [DRY-RUN][Etapa 4] Grillas #gridInformacionReferencia y #gridNotaPca validadas:")
         print(f"    Rubro={rubro_cod} | Genérica={generica_cod}")
         for p_row in pca_llenadas:
             print(
-                f"    - {p_row['clasificador_cod']} | Incremento: {p_row['incremento']} | "
-                f"Disminución: {p_row['disminucion']}"
+                f"    - {p_row['clasificador_cod']} | Disminución: {p_row['disminucion']} | "
+                f"Incremento: {p_row['incremento']} ({p_row.get('origen', '')})"
             )
         print("  [DRY-RUN][Etapa 4] Detenido justo antes de #btnGuardar y Aprobación PCA.\n")
         return {"dry_run": True, "pca_aprobada": False, "lineas_pca": pca_llenadas}
 
-    # Modo normal: Grabar PCA + confirmar (Aceptar -> Aceptar)
+    # Modo normal: Grabar PCA + verificar alertas de error + confirmar (Aceptar -> Aceptar)
     page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
+    page.wait_for_timeout(350)
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Al Guardar", solo_error_explicito=True)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    page.wait_for_timeout(350)
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Confirmación Guardar", solo_error_explicito=True)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
     esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
 
