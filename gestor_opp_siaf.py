@@ -1265,77 +1265,106 @@ def _buscar_fila_meta_en_cadena_programatica(
     max_paginas: int = 100,
 ) -> Tuple[Optional[Locator], Dict[str, str]]:
     """
-    Busca una Meta en #gridCadenaProgramatica comparando igualdad EXACTA
-    únicamente sobre la columna 'Sec Func' (celda_sec_func.strip().zfill(4) == sec_func.zfill(4)),
-    evitando falsos positivos con 'Prg' (Programa Presupuestal) u otras columnas.
-    Recorre todas las páginas del jqGrid si existe paginación y devuelve
-    (locator_fila, {sec_func, prg, finalidad}).
+    Busca una Meta en #gridCadenaProgramatica leyendo EXCLUSIVAMENTE la columna 'Sec Func.'
+    (excluyendo explícitamente la columna 'Meta' que contiene '00001').
+    Estrategia de paginación:
+      1) Intenta seleccionar el valor máximo disponible en select.ui-pg-selbox.
+      2) Calcula pag_estimada = max(1, (int(sec_func) - 1) // filas_por_pagina + 1),
+         salta directamente escribiendo en input.ui-pg-input + Enter y evalúa la página.
+      3) Si no aparece en pag_estimada, compara int(sec_func) contra el primer y último
+         Sec Func. de la página actual para retroceder (pag - 1) o avanzar (pag + 1).
+      4) Lleva un conjunto paginas_visitadas y, si aún no aparece (por ordenamiento distinto),
+         recorre las páginas faltantes desde la 1 hasta sp_1_... usando el botón Siguiente
+         (td.ui-pg-button[id^='next_']:not(.ui-state-disabled)) o input.ui-pg-input + Enter
+         esperando a que cambie el valor de input.ui-pg-input antes de leer cada página.
     """
     target_sf = str(sec_func or "").strip().zfill(4)
     if not target_sf:
         return None, {}
+    target_int: Optional[int] = int(target_sf) if target_sf.isdigit() else None
 
     grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
     gbox_sel = f"#gbox_{grid_id}"
 
-    # Volver a página 1 antes de recorrer
+    # 1) Intentar ampliar el tamaño de página en select.ui-pg-selbox al máximo disponible
     try:
-        first_btn = page.locator(f"{gbox_sel} td[id^='first_']").first
-        if first_btn.count() > 0:
-            cls = str(first_btn.get_attribute("class") or "")
-            if "ui-state-disabled" not in cls.split():
-                first_btn.click(timeout=5000)
+        sel_box = page.locator(f"{gbox_sel} select.ui-pg-selbox").first
+        if sel_box.count() > 0 and sel_box.is_visible():
+            max_opt = page.evaluate(
+                """(gboxSel) => {
+                    const sel = document.querySelector(gboxSel + ' select.ui-pg-selbox');
+                    if (!sel) return null;
+                    const cur = String(sel.value || '').trim();
+                    let bestVal = '';
+                    let bestNum = -1;
+                    for (const opt of Array.from(sel.options)) {
+                        const raw = String(opt.value || opt.textContent || '').trim();
+                        const n = parseInt(raw, 10);
+                        if (!isNaN(n) && n > bestNum) {
+                            bestNum = n;
+                            bestVal = String(opt.value);
+                        }
+                    }
+                    return { cur, bestVal, bestNum };
+                }""",
+                gbox_sel,
+            )
+            if isinstance(max_opt, dict) and max_opt.get("bestVal") and max_opt.get("bestVal") != max_opt.get("cur"):
+                sel_box.select_option(str(max_opt["bestVal"]), timeout=5000)
                 esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+                page.wait_for_timeout(200)
     except Exception:
         pass
 
-    js_find_meta = """({ gridSelector, gboxSel, targetSf }) => {
+    js_inspect_page = """({ gridSelector, gboxSel, targetSf }) => {
         const table = document.querySelector(gridSelector);
         if (!table) return null;
 
         let secIdx = -1;
         let prgIdx = -1;
         let finIdx = -1;
+        let secThId = '';
 
         const gbox = document.querySelector(gboxSel);
         if (gbox) {
             const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
             for (let i = 0; i < ths.length; i++) {
-                const txt = String(ths[i].textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                const idAttr = String(ths[i].id || '').toLowerCase();
+                const idAttr = String(ths[i].id || '').trim();
+                const idLow = idAttr.toLowerCase();
+                const normTxt = String(ths[i].textContent || '')
+                    .replace(/[\\s\\r\\n.]+/g, '')
+                    .toLowerCase();
+
+                // Excluir explícitamente la columna 'Meta' (contiene 00001, no Sec Func.)
+                const isExcludedMeta = (normTxt === 'meta' || idLow.endsWith('_meta'));
                 if (
-                    secIdx < 0 && (
-                        txt === 'sec func' ||
-                        txt === 'sec. func' ||
-                        txt === 'sec. func.' ||
-                        txt === 'secfunc' ||
-                        txt === 'sec_func' ||
-                        txt.includes('sec func') ||
-                        txt.includes('sec. func') ||
-                        txt.includes('secuencia funcional') ||
-                        idAttr.includes('secfunc') ||
-                        idAttr.includes('sec_func')
+                    secIdx < 0 &&
+                    !isExcludedMeta &&
+                    idAttr &&
+                    (
+                        normTxt === 'secfunc' ||
+                        idLow.includes('secfunc') ||
+                        idLow.includes('sec_func')
                     )
                 ) {
                     secIdx = i;
+                    secThId = idAttr;
                 }
                 if (
                     prgIdx < 0 && (
-                        txt === 'prg' ||
-                        txt === 'prg.' ||
-                        txt.startsWith('prg ') ||
-                        txt.includes('programa') ||
-                        idAttr.includes('programa') ||
-                        idAttr.endsWith('_prg')
+                        normTxt === 'prg' ||
+                        normTxt.startsWith('programa') ||
+                        idLow.includes('programa') ||
+                        idLow.endsWith('_prg')
                     )
                 ) {
                     prgIdx = i;
                 }
                 if (
                     finIdx < 0 && (
-                        txt === 'finalidad' ||
-                        txt.includes('finalidad') ||
-                        idAttr.includes('finalidad')
+                        normTxt === 'finalidad' ||
+                        normTxt.includes('finalidad') ||
+                        idLow.includes('finalidad')
                     )
                 ) {
                     finIdx = i;
@@ -1343,23 +1372,54 @@ def _buscar_fila_meta_en_cadena_programatica(
             }
         }
 
+        // Leer estado del paginador actual
+        let curPage = 1;
+        let totalPages = 1;
+        let rowsPerPage = 10;
+        if (gbox) {
+            const inp = gbox.querySelector('input.ui-pg-input');
+            if (inp) {
+                const p = parseInt(String(inp.value || '').trim(), 10);
+                if (!isNaN(p) && p >= 1) curPage = p;
+            }
+            const sp = gbox.querySelector("span[id^='sp_1_']");
+            if (sp) {
+                const tp = parseInt(String(sp.textContent || '').replace(/[^0-9]/g, ''), 10);
+                if (!isNaN(tp) && tp >= 1) totalPages = tp;
+            }
+            const sel = gbox.querySelector('select.ui-pg-selbox');
+            if (sel) {
+                const rpp = parseInt(String(sel.value || '').trim(), 10);
+                if (!isNaN(rpp) && rpp >= 1) rowsPerPage = rpp;
+            }
+        }
+
         const rows = Array.from(table.querySelectorAll('tr.jqgrow'));
         const firstRowSig = rows.length > 0 ? String(rows[0].id || rows[0].textContent || '').slice(0, 80) : '';
+        let firstSecInt = null;
+        let lastSecInt = null;
+        let foundMatch = null;
 
         for (let rIdx = 0; rIdx < rows.length; rIdx++) {
             const row = rows[rIdx];
             const cells = Array.from(row.querySelectorAll('td'));
             let secCell = null;
 
-            // 1) Priorizar aria-describedby explícito de SecFunc / sec_func
+            // 1) Coincidencia exacta por aria-describedby igual al th[id] de Sec Func. (excluyendo _meta)
             for (let c = 0; c < cells.length; c++) {
-                const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
-                if (desc.includes('secfunc') || desc.includes('sec_func')) {
+                const desc = String(cells[c].getAttribute('aria-describedby') || '').trim();
+                const descLow = desc.toLowerCase();
+                if (descLow.endsWith('_meta')) continue;
+                if (
+                    (secThId && desc === secThId) ||
+                    descLow.includes('secfunc') ||
+                    descLow.includes('sec_func')
+                ) {
                     secCell = cells[c];
                     break;
                 }
             }
-            // 2) Fallback por índice de encabezado 'Sec Func'
+            // 2) Fallback exclusivo al índice del encabezado Sec Func.
             if (!secCell && secIdx >= 0 && secIdx < cells.length) {
                 secCell = cells[secIdx];
             }
@@ -1367,84 +1427,193 @@ def _buscar_fila_meta_en_cadena_programatica(
 
             const rawSec = String(secCell.textContent || '').trim();
             if (!rawSec) continue;
-            const normSec = /^\\d+$/.test(rawSec) ? rawSec.padStart(4, '0') : rawSec;
-            if (normSec !== targetSf) {
-                continue;
+            const isDigits = /^\\d+$/.test(rawSec);
+            const normSec = isDigits ? rawSec.padStart(4, '0') : rawSec;
+            if (isDigits) {
+                const secNum = parseInt(rawSec, 10);
+                if (firstSecInt === null) firstSecInt = secNum;
+                lastSecInt = secNum;
             }
 
-            // Extraer Prg y Finalidad únicamente para trazabilidad en log
-            let prgVal = '';
-            let finVal = '';
-            for (let c = 0; c < cells.length; c++) {
-                const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
-                const val = String(cells[c].textContent || '').replace(/\\s+/g, ' ').trim();
-                if (!prgVal && (c === prgIdx || desc.includes('programa') || desc.endsWith('_prg'))) {
-                    prgVal = val;
+            if (normSec === targetSf && !foundMatch) {
+                let prgVal = '';
+                let finVal = '';
+                for (let c = 0; c < cells.length; c++) {
+                    const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
+                    const val = String(cells[c].textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!prgVal && (c === prgIdx || desc.includes('programa') || desc.endsWith('_prg'))) {
+                        prgVal = val;
+                    }
+                    if (!finVal && (c === finIdx || desc.includes('finalidad'))) {
+                        finVal = val;
+                    }
                 }
-                if (!finVal && (c === finIdx || desc.includes('finalidad'))) {
-                    finVal = val;
-                }
+                foundMatch = {
+                    rowIndex: rIdx,
+                    rowId: String(row.id || ''),
+                    sec_func: normSec,
+                    prg: prgVal,
+                    finalidad: finVal,
+                };
             }
-
-            return {
-                found: true,
-                rowIndex: rIdx,
-                rowId: String(row.id || ''),
-                sec_func: normSec,
-                prg: prgVal,
-                finalidad: finVal,
-                firstRowSig: firstRowSig,
-            };
         }
 
         return {
-            found: false,
-            firstRowSig: firstRowSig,
+            found: Boolean(foundMatch),
+            match: foundMatch,
+            curPage,
+            totalPages,
+            rowsPerPage: rowsPerPage || rows.length || 10,
             rowCount: rows.length,
+            firstSecInt,
+            lastSecInt,
+            firstRowSig,
         };
     }"""
 
-    prev_sig = None
-    for _pagina in range(max_paginas):
-        res = page.evaluate(
-            js_find_meta,
+    def _leer_pagina_actual() -> Dict[str, Any]:
+        data = page.evaluate(
+            js_inspect_page,
             {
                 "gridSelector": grid_selector,
                 "gboxSel": gbox_sel,
                 "targetSf": target_sf,
             },
         )
-        if isinstance(res, dict) and res.get("found"):
-            row_id = str(res.get("rowId") or "").strip()
-            row_idx = int(res.get("rowIndex") or 0)
-            info = {
-                "sec_func": str(res.get("sec_func") or target_sf),
-                "prg": str(res.get("prg") or ""),
-                "finalidad": str(res.get("finalidad") or ""),
-            }
-            if row_id:
-                loc = page.locator(f"{grid_selector} tr.jqgrow[id='{row_id}']").first
-                if loc.count() > 0:
-                    return loc, info
-            return page.locator(f"{grid_selector} tr.jqgrow").nth(row_idx), info
+        return data if isinstance(data, dict) else {}
 
-        cur_sig = res.get("firstRowSig") if isinstance(res, dict) else None
-        if prev_sig is not None and cur_sig == prev_sig:
-            break
-        prev_sig = cur_sig
+    def _construir_resultado(data: Dict[str, Any]) -> Tuple[Locator, Dict[str, str]]:
+        match = data.get("match") or {}
+        row_id = str(match.get("rowId") or "").strip()
+        row_idx = int(match.get("rowIndex") or 0)
+        info = {
+            "sec_func": str(match.get("sec_func") or target_sf),
+            "prg": str(match.get("prg") or ""),
+            "finalidad": str(match.get("finalidad") or ""),
+        }
+        if row_id:
+            loc = page.locator(f"{grid_selector} tr.jqgrow[id='{row_id}']").first
+            if loc.count() > 0:
+                return loc, info
+        return page.locator(f"{grid_selector} tr.jqgrow").nth(row_idx), info
 
-        # Avanzar a la página siguiente si existe en el paginador jqGrid
-        try:
-            next_btn = page.locator(f"{gbox_sel} td[id^='next_']").first
-            if next_btn.count() == 0:
+    def _esperar_cambio_pagina(pagina_anterior: int, sig_anterior: str, pagina_esperada: Optional[int] = None) -> None:
+        esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            snap = page.evaluate(
+                """({ gridSelector, gboxSel }) => {
+                    const gbox = document.querySelector(gboxSel);
+                    const inp = gbox ? gbox.querySelector('input.ui-pg-input') : null;
+                    const p = inp ? parseInt(String(inp.value || '').trim(), 10) : NaN;
+                    const firstRow = document.querySelector(gridSelector + ' tr.jqgrow');
+                    const sig = firstRow ? String(firstRow.id || firstRow.textContent || '').slice(0, 80) : '';
+                    return { page: isNaN(p) ? null : p, sig };
+                }""",
+                {"gridSelector": grid_selector, "gboxSel": gbox_sel},
+            )
+            cur_p = snap.get("page") if isinstance(snap, dict) else None
+            cur_sig = str(snap.get("sig") or "") if isinstance(snap, dict) else ""
+            if pagina_esperada is not None and cur_p == pagina_esperada:
+                if cur_p == pagina_anterior or cur_sig != sig_anterior:
+                    break
+            elif cur_p is not None and cur_p != pagina_anterior:
                 break
-            next_cls = str(next_btn.get_attribute("class") or "")
-            if "ui-state-disabled" in next_cls.split():
+            elif cur_sig and cur_sig != sig_anterior:
                 break
-            next_btn.click(timeout=5000)
-            esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
-        except Exception:
-            break
+            page.wait_for_timeout(120)
+        esperar_ajax_y_grid(page, grid_selector, timeout_ms=8000)
+
+    def _ir_a_pagina(destino: int, cur_data: Dict[str, Any], usar_boton_next: bool = False) -> Dict[str, Any]:
+        cur_p = int(cur_data.get("curPage") or 1)
+        sig_prev = str(cur_data.get("firstRowSig") or "")
+        if cur_p == destino:
+            return cur_data
+
+        if usar_boton_next and destino == cur_p + 1:
+            next_btn = page.locator(f"{gbox_sel} td.ui-pg-button[id^='next_']:not(.ui-state-disabled)").first
+            if next_btn.count() > 0:
+                next_btn.click(timeout=5000)
+                _esperar_cambio_pagina(cur_p, sig_prev, pagina_esperada=destino)
+                return _leer_pagina_actual()
+
+        pg_input = page.locator(f"{gbox_sel} input.ui-pg-input").first
+        if pg_input.count() > 0 and pg_input.is_visible():
+            pg_input.click(timeout=4000)
+            pg_input.fill(str(destino), timeout=4000)
+            pg_input.press("Enter", timeout=4000)
+            _esperar_cambio_pagina(cur_p, sig_prev, pagina_esperada=destino)
+            return _leer_pagina_actual()
+
+        # Fallback por botón Siguiente si no hay input.ui-pg-input visible
+        if destino > cur_p:
+            next_btn = page.locator(f"{gbox_sel} td.ui-pg-button[id^='next_']:not(.ui-state-disabled)").first
+            if next_btn.count() > 0:
+                next_btn.click(timeout=5000)
+                _esperar_cambio_pagina(cur_p, sig_prev)
+                return _leer_pagina_actual()
+
+        return _leer_pagina_actual()
+
+    # Leer estado inicial (filas por página, total de páginas, página actual)
+    cur_data = _leer_pagina_actual()
+    if not cur_data:
+        return None, {}
+
+    total_paginas = min(max_paginas, max(1, int(cur_data.get("totalPages") or 1)))
+    filas_por_pagina = max(1, int(cur_data.get("rowsPerPage") or cur_data.get("rowCount") or 10))
+    paginas_visitadas: set[int] = set()
+
+    # 2) Salto directo a página estimada
+    if target_int is not None and total_paginas > 1:
+        pag_estimada = min(total_paginas, max(1, (target_int - 1) // filas_por_pagina + 1))
+        if int(cur_data.get("curPage") or 1) != pag_estimada:
+            print(
+                f"    [Etapa 1] Saltando a página estimada {pag_estimada}/{total_paginas} "
+                f"en {grid_selector} (Sec Func={target_sf}, {filas_por_pagina} filas/pág.)..."
+            )
+            cur_data = _ir_a_pagina(pag_estimada, cur_data)
+
+    cur_p = int(cur_data.get("curPage") or 1)
+    paginas_visitadas.add(cur_p)
+    if cur_data.get("found"):
+        return _construir_resultado(cur_data)
+
+    # 3) Búsqueda direccional comparando int(sec_func) contra primer y último Sec Func. de la página actual
+    first_sec = cur_data.get("firstSecInt")
+    last_sec = cur_data.get("lastSecInt")
+    if target_int is not None and total_paginas > 1:
+        if isinstance(first_sec, int) and target_int < first_sec:
+            # Retroceder página por página (pag - 1) hasta llegar a la página 1
+            for p_dest in range(cur_p - 1, 0, -1):
+                if p_dest in paginas_visitadas:
+                    continue
+                cur_data = _ir_a_pagina(p_dest, cur_data)
+                cur_p = int(cur_data.get("curPage") or p_dest)
+                paginas_visitadas.add(cur_p)
+                if cur_data.get("found"):
+                    return _construir_resultado(cur_data)
+        elif isinstance(last_sec, int) and target_int > last_sec:
+            # Avanzar página por página (pag + 1) hasta total_paginas
+            for p_dest in range(cur_p + 1, total_paginas + 1):
+                if p_dest in paginas_visitadas:
+                    continue
+                cur_data = _ir_a_pagina(p_dest, cur_data, usar_boton_next=True)
+                cur_p = int(cur_data.get("curPage") or p_dest)
+                paginas_visitadas.add(cur_p)
+                if cur_data.get("found"):
+                    return _construir_resultado(cur_data)
+
+    # 4) Fallback completo: revisar cualquier página faltante desde la 1 hasta total_paginas
+    paginas_faltantes = [p for p in range(1, total_paginas + 1) if p not in paginas_visitadas]
+    for p_dest in paginas_faltantes:
+        cur_p_now = int(cur_data.get("curPage") or 1)
+        cur_data = _ir_a_pagina(p_dest, cur_data, usar_boton_next=(p_dest == cur_p_now + 1))
+        cur_p_after = int(cur_data.get("curPage") or p_dest)
+        paginas_visitadas.add(cur_p_after)
+        paginas_visitadas.add(p_dest)
+        if cur_data.get("found"):
+            return _construir_resultado(cur_data)
 
     return None, {}
 
