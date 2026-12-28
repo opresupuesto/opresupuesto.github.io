@@ -1,0 +1,65 @@
+name: Build Gestor OPP SIAF (.exe)
+
+on:
+  push:
+    paths:
+      - 'bot-siaf/**'
+      - '.github/workflows/build-gestor-opp-exe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies and PyInstaller
+        working-directory: bot-siaf
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Gestor_OPP_SIAF.exe with PyInstaller
+        working-directory: bot-siaf
+        run: |
+          pyinstaller --noconfirm --clean --noconsole --onefile --name Gestor_OPP_SIAF --icon=opp_icon.ico --add-data "selectores_siaf.json;." --add-data "opp_icon.ico;." --hidden-import gestor_opp_siaf --collect-all pystray --collect-all playwright gestor_opp_gui.py
+
+      - name: Verify executable output
+        shell: pwsh
+        run: |
+          $exe = "bot-siaf/dist/Gestor_OPP_SIAF.exe"
+          if (-not (Test-Path $exe)) {
+            throw "No se generó $exe"
+          }
+          Get-Item $exe | Format-List Name, Length, FullName
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gestor_OPP_SIAF-windows-exe
+          path: bot-siaf/dist/Gestor_OPP_SIAF.exe
+          retention-days: 30
+
+      - name: Publish executable to GitHub Release (desktop-latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "desktop-latest"
+          $exe = "bot-siaf/dist/Gestor_OPP_SIAF.exe"
+          $notes = "Aplicativo de escritorio Gestor OPP SIAF para Windows (.exe independiente con bandeja del sistema en Iconos ocultos, inicio opcional con Windows y reutilizacion automatica de Chrome/Edge)."
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe --clobber
+          } else {
+            gh release create $tag $exe --title "Gestor OPP SIAF (Escritorio Windows)" --notes $notes
+          }
