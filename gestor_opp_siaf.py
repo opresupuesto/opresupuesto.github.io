@@ -1258,6 +1258,197 @@ def _existe_clasificador_en_grid_etapa1(
     return False
 
 
+def _buscar_fila_meta_en_cadena_programatica(
+    page: Page,
+    grid_selector: str,
+    sec_func: str,
+    max_paginas: int = 100,
+) -> Tuple[Optional[Locator], Dict[str, str]]:
+    """
+    Busca una Meta en #gridCadenaProgramatica comparando igualdad EXACTA
+    únicamente sobre la columna 'Sec Func' (celda_sec_func.strip().zfill(4) == sec_func.zfill(4)),
+    evitando falsos positivos con 'Prg' (Programa Presupuestal) u otras columnas.
+    Recorre todas las páginas del jqGrid si existe paginación y devuelve
+    (locator_fila, {sec_func, prg, finalidad}).
+    """
+    target_sf = str(sec_func or "").strip().zfill(4)
+    if not target_sf:
+        return None, {}
+
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+
+    # Volver a página 1 antes de recorrer
+    try:
+        first_btn = page.locator(f"{gbox_sel} td[id^='first_']").first
+        if first_btn.count() > 0:
+            cls = str(first_btn.get_attribute("class") or "")
+            if "ui-state-disabled" not in cls.split():
+                first_btn.click(timeout=5000)
+                esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+    except Exception:
+        pass
+
+    js_find_meta = """({ gridSelector, gboxSel, targetSf }) => {
+        const table = document.querySelector(gridSelector);
+        if (!table) return null;
+
+        let secIdx = -1;
+        let prgIdx = -1;
+        let finIdx = -1;
+
+        const gbox = document.querySelector(gboxSel);
+        if (gbox) {
+            const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+            for (let i = 0; i < ths.length; i++) {
+                const txt = String(ths[i].textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const idAttr = String(ths[i].id || '').toLowerCase();
+                if (
+                    secIdx < 0 && (
+                        txt === 'sec func' ||
+                        txt === 'sec. func' ||
+                        txt === 'sec. func.' ||
+                        txt === 'secfunc' ||
+                        txt === 'sec_func' ||
+                        txt.includes('sec func') ||
+                        txt.includes('sec. func') ||
+                        txt.includes('secuencia funcional') ||
+                        idAttr.includes('secfunc') ||
+                        idAttr.includes('sec_func')
+                    )
+                ) {
+                    secIdx = i;
+                }
+                if (
+                    prgIdx < 0 && (
+                        txt === 'prg' ||
+                        txt === 'prg.' ||
+                        txt.startsWith('prg ') ||
+                        txt.includes('programa') ||
+                        idAttr.includes('programa') ||
+                        idAttr.endsWith('_prg')
+                    )
+                ) {
+                    prgIdx = i;
+                }
+                if (
+                    finIdx < 0 && (
+                        txt === 'finalidad' ||
+                        txt.includes('finalidad') ||
+                        idAttr.includes('finalidad')
+                    )
+                ) {
+                    finIdx = i;
+                }
+            }
+        }
+
+        const rows = Array.from(table.querySelectorAll('tr.jqgrow'));
+        const firstRowSig = rows.length > 0 ? String(rows[0].id || rows[0].textContent || '').slice(0, 80) : '';
+
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const cells = Array.from(row.querySelectorAll('td'));
+            let secCell = null;
+
+            // 1) Priorizar aria-describedby explícito de SecFunc / sec_func
+            for (let c = 0; c < cells.length; c++) {
+                const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
+                if (desc.includes('secfunc') || desc.includes('sec_func')) {
+                    secCell = cells[c];
+                    break;
+                }
+            }
+            // 2) Fallback por índice de encabezado 'Sec Func'
+            if (!secCell && secIdx >= 0 && secIdx < cells.length) {
+                secCell = cells[secIdx];
+            }
+            if (!secCell) continue;
+
+            const rawSec = String(secCell.textContent || '').trim();
+            if (!rawSec) continue;
+            const normSec = /^\\d+$/.test(rawSec) ? rawSec.padStart(4, '0') : rawSec;
+            if (normSec !== targetSf) {
+                continue;
+            }
+
+            // Extraer Prg y Finalidad únicamente para trazabilidad en log
+            let prgVal = '';
+            let finVal = '';
+            for (let c = 0; c < cells.length; c++) {
+                const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
+                const val = String(cells[c].textContent || '').replace(/\\s+/g, ' ').trim();
+                if (!prgVal && (c === prgIdx || desc.includes('programa') || desc.endsWith('_prg'))) {
+                    prgVal = val;
+                }
+                if (!finVal && (c === finIdx || desc.includes('finalidad'))) {
+                    finVal = val;
+                }
+            }
+
+            return {
+                found: true,
+                rowIndex: rIdx,
+                rowId: String(row.id || ''),
+                sec_func: normSec,
+                prg: prgVal,
+                finalidad: finVal,
+                firstRowSig: firstRowSig,
+            };
+        }
+
+        return {
+            found: false,
+            firstRowSig: firstRowSig,
+            rowCount: rows.length,
+        };
+    }"""
+
+    prev_sig = None
+    for _pagina in range(max_paginas):
+        res = page.evaluate(
+            js_find_meta,
+            {
+                "gridSelector": grid_selector,
+                "gboxSel": gbox_sel,
+                "targetSf": target_sf,
+            },
+        )
+        if isinstance(res, dict) and res.get("found"):
+            row_id = str(res.get("rowId") or "").strip()
+            row_idx = int(res.get("rowIndex") or 0)
+            info = {
+                "sec_func": str(res.get("sec_func") or target_sf),
+                "prg": str(res.get("prg") or ""),
+                "finalidad": str(res.get("finalidad") or ""),
+            }
+            if row_id:
+                loc = page.locator(f"{grid_selector} tr.jqgrow[id='{row_id}']").first
+                if loc.count() > 0:
+                    return loc, info
+            return page.locator(f"{grid_selector} tr.jqgrow").nth(row_idx), info
+
+        cur_sig = res.get("firstRowSig") if isinstance(res, dict) else None
+        if prev_sig is not None and cur_sig == prev_sig:
+            break
+        prev_sig = cur_sig
+
+        # Avanzar a la página siguiente si existe en el paginador jqGrid
+        try:
+            next_btn = page.locator(f"{gbox_sel} td[id^='next_']").first
+            if next_btn.count() == 0:
+                break
+            next_cls = str(next_btn.get_attribute("class") or "")
+            if "ui-state-disabled" in next_cls.split():
+                break
+            next_btn.click(timeout=5000)
+            esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+        except Exception:
+            break
+
+    return None, {}
+
+
 def ejecutar_etapa1_clasificadores(
     page: Page,
     nota: Dict[str, Any],
@@ -1271,8 +1462,10 @@ def ejecutar_etapa1_clasificadores(
       - No se ejecuta por defecto si todas las partidas traen requiere_etapa1=False
         y no se pasó --forzar-etapa1.
       - Si una o más partidas requieren Etapa 1 (o en fallback automático desde Etapa 2),
-        verifica primero #gridClasificadoresGasto validando Rubro (Rb) + Clasificador
-        (recorriendo todas las páginas del jqGrid) y solo incorpora las que realmente falten.
+        ubica la fila de la Meta en #gridCadenaProgramatica por coincidencia exacta en
+        la columna 'Sec Func' (recorriendo páginas), verifica primero
+        #gridClasificadoresGasto validando Rubro (Rb) + Clasificador y solo incorpora
+        las que realmente falten.
       - Cierra siempre el modal "Clasificadores de Gasto" en bloque finally al terminar
         cada meta y al salir de Etapa 1.
     """
@@ -1320,11 +1513,20 @@ def ejecutar_etapa1_clasificadores(
 
     try:
         for sec_func, clasificadores in por_meta.items():
-            fila_meta = buscar_fila_jqgrid(page, cfg["grid_metas"], sec_func=sec_func)
+            fila_meta, meta_info = _buscar_fila_meta_en_cadena_programatica(
+                page, cfg["grid_metas"], sec_func=sec_func
+            )
             if fila_meta is None:
                 raise RuntimeError(
-                    f"[Etapa 1] No se encontró la Meta {sec_func} en {cfg['grid_metas']}."
+                    f"[Etapa 1] No se encontró la Meta (Sec Func={sec_func}) en {cfg['grid_metas']}."
                 )
+
+            print(
+                f"  [Etapa 1] Abriendo Clasif. de "
+                f"SecFunc={meta_info.get('sec_func', sec_func)}, "
+                f"Prg={meta_info.get('prg', '')}, "
+                f"Finalidad={meta_info.get('finalidad', '')}"
+            )
 
             link_clasif = fila_meta.locator(cfg["link_clasif_en_fila"]).first
             link_clasif.scroll_into_view_if_needed(timeout=3000)
