@@ -31,35 +31,96 @@ jobs:
       - name: Build Gestor_OPP_SIAF.exe with PyInstaller
         working-directory: bot-siaf
         run: |
-          pyinstaller --noconfirm --clean --noconsole --onefile --name Gestor_OPP_SIAF --icon=opp_icon.ico --add-data "selectores_siaf.json;." --add-data "opp_icon.ico;." --hidden-import gestor_opp_siaf --collect-all pystray --collect-all playwright gestor_opp_gui.py
+          pyinstaller --noconfirm --clean --noconsole --onefile --name Gestor_OPP_SIAF --icon=opp_icon.ico --add-data "gestor_opp_gui.py;." --add-data "gestor_opp_siaf.py;." --add-data "gestor_opp_updater.py;." --add-data "selectores_siaf.json;." --add-data "version.json;." --add-data "opp_icon.ico;." --collect-all pystray --collect-all playwright --collect-all truststore --hidden-import gestor_opp_gui --hidden-import gestor_opp_siaf --hidden-import gestor_opp_updater --hidden-import requests --hidden-import PIL --hidden-import PIL.Image --hidden-import PIL.ImageDraw --hidden-import tkinter --hidden-import tkinter.ttk --hidden-import tkinter.filedialog --hidden-import tkinter.messagebox --hidden-import winreg --hidden-import http.server --hidden-import socketserver --hidden-import urllib.request --hidden-import urllib.error --hidden-import ssl --hidden-import hashlib --hidden-import zipfile --hidden-import shutil --hidden-import subprocess --hidden-import threading --hidden-import queue --hidden-import base64 --hidden-import csv gestor_opp_launcher.py
 
-      - name: Verify executable output
+      - name: Package app_bundle.zip and generate enriched version.json
+        working-directory: bot-siaf
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import zipfile
+          from pathlib import Path
+
+          dist = Path('dist')
+          exe_path = dist / 'Gestor_OPP_SIAF.exe'
+          if not exe_path.exists():
+              raise SystemExit('No se generó dist/Gestor_OPP_SIAF.exe')
+
+          allowed_files = [
+              'gestor_opp_gui.py',
+              'gestor_opp_siaf.py',
+              'gestor_opp_updater.py',
+              'selectores_siaf.json',
+          ]
+          bundle_path = dist / 'app_bundle.zip'
+          with zipfile.ZipFile(bundle_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for fname in allowed_files:
+                  src = Path(fname)
+                  if not src.exists():
+                      raise SystemExit(f'Falta archivo requerido para app_bundle.zip: {fname}')
+                  zf.write(src, arcname=fname)
+
+          def sha256_of(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open('rb') as fh:
+                  for chunk in iter(lambda: fh.read(65536), b''):
+                      h.update(chunk)
+              return h.hexdigest().lower()
+
+          base_url = 'https://github.com/opresupuesto/opresupuesto.github.io/releases/download/desktop-latest'
+          manifest = json.loads(Path('version.json').read_text(encoding='utf-8'))
+          manifest.update({
+              'exe_url': f'{base_url}/Gestor_OPP_SIAF.exe',
+              'exe_sha256': sha256_of(exe_path),
+              'exe_size': exe_path.stat().st_size,
+              'app_bundle_url': f'{base_url}/app_bundle.zip',
+              'app_bundle_sha256': sha256_of(bundle_path),
+              'app_bundle_size': bundle_path.stat().st_size,
+          })
+
+          out_manifest = dist / 'version.json'
+          out_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+      - name: Verify release artifacts
         shell: pwsh
         run: |
-          $exe = "bot-siaf/dist/Gestor_OPP_SIAF.exe"
-          if (-not (Test-Path $exe)) {
-            throw "No se generó $exe"
+          $files = @(
+            "bot-siaf/dist/Gestor_OPP_SIAF.exe",
+            "bot-siaf/dist/app_bundle.zip",
+            "bot-siaf/dist/version.json"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) {
+              throw "No se generó $f"
+            }
+            Get-Item $f | Format-List Name, Length, FullName
           }
-          Get-Item $exe | Format-List Name, Length, FullName
 
-      - name: Upload workflow artifact
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Gestor_OPP_SIAF-windows-exe
-          path: bot-siaf/dist/Gestor_OPP_SIAF.exe
+          name: Gestor_OPP_SIAF-windows-release
+          path: |
+            bot-siaf/dist/Gestor_OPP_SIAF.exe
+            bot-siaf/dist/app_bundle.zip
+            bot-siaf/dist/version.json
           retention-days: 30
 
-      - name: Publish executable to GitHub Release (desktop-latest)
+      - name: Publish artifacts to GitHub Release (desktop-latest)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "desktop-latest"
           $exe = "bot-siaf/dist/Gestor_OPP_SIAF.exe"
-          $notes = "Aplicativo de escritorio Gestor OPP SIAF para Windows (.exe independiente con bandeja del sistema en Iconos ocultos, inicio opcional con Windows y reutilizacion automatica de Chrome/Edge)."
+          $bundle = "bot-siaf/dist/app_bundle.zip"
+          $manifest = "bot-siaf/dist/version.json"
+          $notes = "Aplicativo de escritorio Gestor OPP SIAF para Windows (instalacion fija en C:\Gestor_OPP_SIAF, actualizacion interna automatica mediante app_bundle.zip y version.json, bandeja en Iconos ocultos y reutilizacion de Chrome/Edge)."
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $exe --clobber
+            gh release upload $tag $exe $bundle $manifest --clobber
           } else {
-            gh release create $tag $exe --title "Gestor OPP SIAF (Escritorio Windows)" --notes $notes
+            gh release create $tag $exe $bundle $manifest --title "Gestor OPP SIAF (Escritorio Windows)" --notes $notes
           }
