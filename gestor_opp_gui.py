@@ -22,6 +22,7 @@ Interfaz gráfica independiente en Python (tkinter + ttk) con:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -238,6 +239,155 @@ def _notificar_instancia_existente(oculto: bool = False) -> bool:
 
 
 # ============================================================================
+# GESTOR DE SESIÓN REUTILIZABLE DE NAVEGADOR SIAF WEB (CHROME / EDGE)
+# ============================================================================
+
+class SiafSessionManager:
+    """
+    Mantiene una sesión reutilizable de Chrome/Edge en SIAF Web dentro de un único
+    hilo dedicado (requisito de Playwright sync_api) para evitar pedir login/captcha
+    en cada descarga consecutiva de reportes.
+    """
+
+    def __init__(self) -> None:
+        self._tasks: "queue.Queue[Optional[Tuple[Callable[[Any], Any], Callable[[str], bool], Dict[str, Any], threading.Event]]]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+
+    def _ensure_worker_thread(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="GestorOppSiafSession",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _is_page_logged_in(self) -> bool:
+        if self._page is None:
+            return False
+        try:
+            if self._page.is_closed():
+                return False
+            url_low = (self._page.url or "").lower()
+            if not url_low or "siafadmapp" not in url_low or "/login" in url_low:
+                return False
+            # Confirmar que existe algún control propio de sesión iniciada
+            has_shell = (
+                self._page.locator(
+                    "#rol, #ui-accordion-accordion-header-0, #ui-accordion-accordion-header-2, #cboAnioEjecucion, #cboTipo"
+                ).count()
+                > 0
+            )
+            return has_shell
+        except Exception:
+            return False
+
+    def _close_browser_internal(self) -> None:
+        for obj in (self._context, self._browser):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self._page = None
+        self._context = None
+        self._browser = None
+
+    def _ensure_page_ready(self, login_prompt_cb: Callable[[str], bool]) -> Any:
+        if siaf_core.sync_playwright is None:
+            raise RuntimeError(
+                "Playwright no está instalado en este equipo. Ejecute iniciar_gestor_opp.bat."
+            )
+
+        if self._is_page_logged_in():
+            print("[INFO] Reutilizando sesión activa de Chrome/Edge en SIAF Web.")
+            try:
+                self._page.bring_to_front()
+            except Exception:
+                pass
+            return self._page
+
+        self._close_browser_internal()
+        if self._pw is None:
+            self._pw = siaf_core.sync_playwright().start()
+
+        self._browser = siaf_core.lanzar_navegador_siaf(self._pw, headless=False)
+        self._context = self._browser.new_context(accept_downloads=True)
+        self._page = self._context.new_page()
+        print(f"[INFO] Abriendo SIAF Web para iniciar sesión: {siaf_core.DEFAULT_LOGIN_URL}")
+        self._page.goto(siaf_core.DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+
+        ok_login = login_prompt_cb(
+            "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana de Chrome/Edge "
+            "y haga clic en Continuar para descargar el reporte automáticamente.\n\n"
+            "La ventana permanecerá abierta para reutilizar la sesión en próximas sincronizaciones."
+        )
+        if not ok_login:
+            self._close_browser_internal()
+            raise RuntimeError("Operación cancelada por el usuario antes de iniciar sesión en SIAF Web.")
+
+        return self._page
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._tasks.get()
+            if item is None:
+                self._close_browser_internal()
+                if self._pw is not None:
+                    try:
+                        self._pw.stop()
+                    except Exception:
+                        pass
+                    self._pw = None
+                break
+
+            task_fn, login_prompt_cb, holder, done_ev = item
+            try:
+                page = self._ensure_page_ready(login_prompt_cb)
+                holder["result"] = task_fn(page)
+            except Exception as exc:
+                holder["error"] = exc
+            finally:
+                done_ev.set()
+
+    def run_with_page(
+        self,
+        task_fn: Callable[[Any], Any],
+        login_prompt_cb: Callable[[str], bool],
+        timeout: float = 300.0,
+    ) -> Any:
+        self._ensure_worker_thread()
+        holder: Dict[str, Any] = {}
+        done_ev = threading.Event()
+        self._tasks.put((task_fn, login_prompt_cb, holder, done_ev))
+        finished = done_ev.wait(timeout=timeout)
+        if not finished:
+            raise TimeoutError(
+                "Tiempo de espera agotado al ejecutar la descarga en SIAF Web."
+            )
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result")
+
+    def close(self) -> None:
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            self._tasks.put(None)
+            try:
+                t.join(timeout=3.0)
+            except Exception:
+                pass
+
+
+# ============================================================================
 # ESTADO COMPARTIDO + PUENTE HTTP LOCAL UNIVERSAL (127.0.0.1:8765)
 # ============================================================================
 
@@ -253,6 +403,9 @@ class BridgeState:
         self.busy: bool = False
         self.on_lote_received: Optional[Callable[[int], None]] = None
         self.on_show_requested: Optional[Callable[[], None]] = None
+        self.on_download_reporte: Optional[
+            Callable[[str, Optional[str]], Tuple[int, Dict[str, Any]]]
+        ] = None
 
     def get_health(self) -> Dict[str, Any]:
         with self.lock:
@@ -272,6 +425,25 @@ class BridgeState:
                 cb()
             except Exception:
                 pass
+
+    def request_download_reporte(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        tipo = str(payload.get("tipo") or "G").strip().upper()
+        if tipo not in ("G", "I"):
+            return 400, {
+                "ok": False,
+                "error": f"Parámetro 'tipo' inválido: '{tipo}'. Use 'G' (Gasto) o 'I' (Ingreso).",
+            }
+        anio_raw = payload.get("anio")
+        anio = str(anio_raw).strip() if anio_raw is not None and str(anio_raw).strip() else None
+
+        with self.lock:
+            cb = self.on_download_reporte
+        if cb is None:
+            return 503, {
+                "ok": False,
+                "error": "El módulo de descarga SIAF no está listo en el aplicativo local.",
+            }
+        return cb(tipo, anio)
 
     def receive_lote(self, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         raw_lote = payload.get("lote") if isinstance(payload.get("lote"), dict) else payload
@@ -393,6 +565,32 @@ def create_bridge_server(
                 self._send_json(200, {"ok": True, "shown": True})
                 return
 
+            if path == "/api/siaf/descargar-reporte":
+                try:
+                    content_length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    content_length = 0
+
+                if content_length > 2 * 1024 * 1024:
+                    self._send_json(400, {"ok": False, "error": "Tamaño de solicitud inválido."})
+                    return
+
+                payload: Dict[str, Any] = {}
+                if content_length > 0:
+                    try:
+                        raw_body = self.rfile.read(content_length)
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            raise ValueError("JSON raíz debe ser un objeto.")
+                        payload = parsed
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": f"JSON inválido: {exc}"})
+                        return
+
+                status_code, response = state.request_download_reporte(payload)
+                self._send_json(status_code, response)
+                return
+
             if path != "/api/lote":
                 self._send_json(404, {"ok": False, "error": "Ruta no encontrada."})
                 return
@@ -462,6 +660,7 @@ class GestorOppDesktopApp:
         siaf_core.asegurar_carpetas()
         self.selectores = self._cargar_selectores_seguro()
         self.state = BridgeState()
+        self.siaf_session = SiafSessionManager()
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.bridge_server: Optional[ThreadingHTTPServer] = None
         self.bridge_active = False
@@ -498,6 +697,7 @@ class GestorOppDesktopApp:
 
         self.state.on_lote_received = self._handle_bridge_lote_received
         self.state.on_show_requested = self._handle_bridge_show_requested
+        self.state.on_download_reporte = self._handle_bridge_download_reporte
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_click)
         self.root.bind("<Unmap>", self._on_window_unmap)
         self.root.after(120, self._poll_log_queue)
@@ -911,6 +1111,22 @@ class GestorOppDesktopApp:
             command=self._iniciar_descarga_reportes,
         )
         self.btn_descargar_reportes.pack(side=tk.RIGHT)
+
+        self.btn_descargar_reporte_gasto = tk.Button(
+            filtros_frame,
+            text="Descargar ReporteGasto (SIAF)",
+            font=("Segoe UI", 9, "bold"),
+            bg="#0F2D5C",
+            fg="#E5B83B",
+            activebackground="#173D7A",
+            activeforeground="#FDE68A",
+            relief=tk.FLAT,
+            padx=14,
+            pady=7,
+            cursor="hand2",
+            command=self._iniciar_descarga_reporte_gasto,
+        )
+        self.btn_descargar_reporte_gasto.pack(side=tk.RIGHT, padx=(0, 8))
 
         # Barra de progreso de reportes (0% - 100%)
         rep_prog_card = tk.Frame(
@@ -1606,6 +1822,7 @@ class GestorOppDesktopApp:
             self.btn_cargar_json.configure(state=st)
             self.btn_limpiar_cola.configure(state=st)
             self.btn_descargar_reportes.configure(state=st)
+            self.btn_descargar_reporte_gasto.configure(state=st)
 
         self.root.after(0, _apply)
 
@@ -1944,6 +2161,162 @@ class GestorOppDesktopApp:
     # ACCIONES PESTAÑA 2: DESCARGA DE REPORTES SIAF
     # ------------------------------------------------------------------
 
+    def _ejecutar_descarga_reporte_siaf_core(
+        self,
+        tipo: str,
+        anio: Optional[str],
+        desde_web: bool = False,
+        incluir_base64: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Ejecuta descargar_reporte_siaf reutilizando la sesión activa de Chrome/Edge en
+        SIAF Web (vía self.siaf_session), actualizando progreso y logs en la interfaz.
+        """
+        tipo_norm = str(tipo or "G").strip().upper()
+        anio_eff = str(anio or self.rep_anio_var.get() or datetime.datetime.now().year).strip()
+        etiqueta = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+        origen = "Gestor OPP Web" if desde_web else "botón manual"
+
+        with self.state.lock:
+            if self.state.busy:
+                raise RuntimeError(
+                    "Gestor OPP SIAF está procesando otra operación en curso. Espera a que finalice."
+                )
+            self.state.busy = True
+
+        self._set_controls_busy(True)
+        try:
+            self.root.after(0, lambda: self.notebook.select(self.tab_reportes))
+            if desde_web:
+                self.root.after(0, self._mostrar_ventana)
+
+            self._set_reportes_progress(
+                10,
+                f"Preparando descarga de {etiqueta} {anio_eff} desde SIAF Web ({origen})...",
+            )
+            self._append_rep_log(
+                f"[INFO] Iniciando descarga automática de {etiqueta} (tipo={tipo_norm}, ejercicio={anio_eff}) vía {origen}..."
+            )
+
+            def _login_cb(msg: str) -> bool:
+                self.root.after(0, self._mostrar_ventana)
+                return self._esperar_login_grafico(msg)
+
+            def _task(page: Any) -> Dict[str, Any]:
+                self._set_reportes_progress(
+                    35,
+                    f"Navegando a Exportar Información Presupuestaria ({etiqueta} {anio_eff})...",
+                )
+                return siaf_core.descargar_reporte_siaf(
+                    page,
+                    tipo=tipo_norm,
+                    anio=anio_eff,
+                    selectores=self.selectores,
+                )
+
+            res = self.siaf_session.run_with_page(_task, _login_cb, timeout=300.0)
+            ruta = Path(str(res["ruta_archivo"]))
+
+            self._set_reportes_progress(
+                100,
+                f"{res['nombre_archivo']} descargado ({int(res['tamano_bytes']):,} bytes).",
+            )
+            self._append_rep_log(
+                f"[OK] {res['nombre_archivo']} guardado ({int(res['tamano_bytes']):,} bytes)\n"
+                f"     Ruta: {ruta}"
+            )
+            self._append_log(
+                f"[OK] Reporte SIAF descargado: {res['nombre_archivo']} -> {ruta}"
+            )
+
+            payload_out: Dict[str, Any] = dict(res)
+            ext = ruta.suffix.lower()
+            payload_out["mime_type"] = (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                if ext == ".xlsx"
+                else "application/vnd.ms-excel"
+            )
+            if incluir_base64:
+                raw_bytes = ruta.read_bytes()
+                payload_out["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            return payload_out
+        except Exception as exc:
+            self._set_reportes_progress(0, f"Error al descargar {etiqueta}: {exc}")
+            self._append_rep_log(f"[ERROR] Descarga {etiqueta}: {exc}")
+            raise
+        finally:
+            self._set_controls_busy(False)
+
+    def _handle_bridge_download_reporte(
+        self,
+        tipo: str,
+        anio: Optional[str],
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Handler HTTP local para POST /api/siaf/descargar-reporte."""
+        with self.state.lock:
+            if self.state.busy:
+                return 409, {
+                    "ok": False,
+                    "error": "Gestor OPP SIAF está ocupado ejecutando otra operación. Intenta al finalizar.",
+                }
+        try:
+            res = self._ejecutar_descarga_reporte_siaf_core(
+                tipo=tipo,
+                anio=anio,
+                desde_web=True,
+                incluir_base64=True,
+            )
+            return 200, res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)}
+
+    def _iniciar_descarga_reporte_gasto(self) -> None:
+        """Dispara manualmente la descarga calibrada de ReporteGasto.xls desde SIAF Web."""
+        with self.state.lock:
+            if self.state.busy:
+                return
+
+        if siaf_core.sync_playwright is None:
+            messagebox.showerror(
+                "Playwright no disponible",
+                "No se encontró Playwright en el entorno virtual. Ejecuta iniciar_gestor_opp.bat para completar la instalación.",
+                parent=self.root,
+            )
+            return
+
+        anio = self.rep_anio_var.get().strip() or str(datetime.datetime.now().year)
+
+        def _worker() -> None:
+            try:
+                res = self._ejecutar_descarga_reporte_siaf_core(
+                    tipo="G",
+                    anio=anio,
+                    desde_web=False,
+                    incluir_base64=False,
+                )
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "ReporteGasto descargado",
+                        f"ReporteGasto descargado correctamente desde SIAF Web.\n\n"
+                        f"Archivo: {res.get('nombre_archivo')}\n"
+                        f"Tamaño: {int(res.get('tamano_bytes') or 0):,} bytes\n"
+                        f"Ruta:\n{res.get('ruta_archivo')}",
+                        parent=self.root,
+                    ),
+                )
+            except Exception as exc:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Error al descargar ReporteGasto",
+                        f"No se pudo descargar ReporteGasto desde SIAF Web:\n\n{exc}",
+                        parent=self.root,
+                    ),
+                )
+
+        threading.Thread(target=_worker, name="GestorOppDescargarReporteGasto", daemon=True).start()
+
     def _iniciar_descarga_reportes(self) -> None:
         with self.state.lock:
             if self.state.busy:
@@ -2235,6 +2608,11 @@ class GestorOppDesktopApp:
                 self.bridge_server.server_close()
             except Exception:
                 pass
+
+        try:
+            self.siaf_session.close()
+        except Exception:
+            pass
 
         sys.stdout = self._orig_stdout
         sys.stderr = self._orig_stderr

@@ -4043,6 +4043,244 @@ def _click_primero_generico(page: Page, candidatos: List[str], timeout_ms: int =
     return False
 
 
+def descargar_reporte_siaf(
+    page: Page,
+    tipo: str = "G",
+    anio: Optional[str] = None,
+    carpeta_destino: Optional[Path] = None,
+    selectores: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Descarga automáticamente ReporteGasto.xls (tipo='G') o ReporteIngreso.xls (tipo='I')
+    desde SIAF Web -> Reportes -> Exportar Información Presupuestaria (opcion=16232).
+
+    Pasos calibrados:
+      1) Asegura módulo activo 'Presupuestal Pliego' (#rol = '187').
+      2) Navega a Exportar Información Presupuestaria vía a[href*='opcion=16232'] (o URL directa).
+      3) Selecciona #cboAnioEjecucion si se especifica (o año vigente).
+      4) Selecciona #cboTipo ('G' o 'I').
+      5) Captura la descarga con page.expect_download(timeout=120000) al pulsar #btnExport.
+      6) Guarda con timestamp y copia a *_latest.xls en datos/reportes_siaf/marco_presupuestal/.
+    """
+    tipo_norm = str(tipo or "G").strip().upper()
+    if tipo_norm not in ("G", "I"):
+        raise ValueError(f"Tipo de reporte SIAF inválido: '{tipo}'. Usa 'G' (Gasto) o 'I' (Ingreso).")
+
+    anio_str = str(anio or datetime.datetime.now().year).strip()
+    sel_cfg = selectores if selectores is not None else cargar_selectores()
+    exp_cfg = sel_cfg.get("exportar_informacion_presupuestaria") or {}
+    mod_cfg = sel_cfg.get("modulo") or {}
+
+    menu_href_sel = str(exp_cfg.get("menu_href") or "a[href*='opcion=16232']")
+    menu_texto = str(exp_cfg.get("menu_texto") or "Exportar Información Presupuestaria")
+    url_parcial = str(
+        exp_cfg.get("url_parcial") or "privado/reportes/certificacion/informacionPresupuestaria"
+    ).lstrip("/")
+    cbo_anio_sel = str(exp_cfg.get("cbo_anio") or "#cboAnioEjecucion")
+    cbo_tipo_sel = str(exp_cfg.get("cbo_tipo") or "#cboTipo")
+    btn_export_sel = str(exp_cfg.get("btn_exportar") or "#btnExport")
+    sel_rol = str(mod_cfg.get("select_rol") or "#rol")
+    rol_obj = str(mod_cfg.get("rol_objetivo") or "Presupuestal Pliego")
+    acord_rep_sel = str(mod_cfg.get("acordeon_reportes") or "#ui-accordion-accordion-header-2")
+    url_directa = f"{SIAF_ORIGIN}/siafadmapp/{url_parcial}"
+
+    etiqueta_tipo = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+    print(
+        f"\n  [Reportes SIAF] Descargando {etiqueta_tipo} (tipo={tipo_norm}, año={anio_str}) "
+        "desde Exportar Información Presupuestaria..."
+    )
+
+    # Cerrar cualquier modal jQuery UI residual
+    try:
+        if page.locator("div.ui-widget-overlay:visible").count() > 0:
+            cerrar_modales_jquery_visibles(page, timeout_ms=4000)
+    except Exception:
+        pass
+
+    # 1) Asegurar módulo activo 'Presupuestal Pliego' (#rol = '187')
+    if page.locator(sel_rol).count() == 0:
+        url_base = str(sel_cfg.get("url_base") or f"{SIAF_ORIGIN}/siafadmapp/privado/menu").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    if page.locator(sel_rol).count() > 0:
+        seleccionar_combo_siaf(
+            page,
+            sel_rol,
+            "187",
+            candidatos_extra=[rol_obj],
+            timeout_ms=8000,
+            obligatorio=False,
+        )
+    asegurar_modulo_pliego(page, sel_cfg)
+
+    # 2) Navegar a Reportes -> Exportar Información Presupuestaria
+    ya_en_pantalla = False
+    try:
+        if (
+            url_parcial.lower() in (page.url or "").lower()
+            and page.locator(cbo_tipo_sel).count() > 0
+            and page.locator(cbo_tipo_sel).first.is_visible()
+            and page.locator(btn_export_sel).count() > 0
+            and page.locator(btn_export_sel).first.is_visible()
+        ):
+            ya_en_pantalla = True
+    except Exception:
+        ya_en_pantalla = False
+
+    if not ya_en_pantalla:
+        link_loc = page.locator(menu_href_sel).first
+        if link_loc.count() == 0:
+            link_loc = page.locator(f"a:has-text('{menu_texto}')").first
+
+        if link_loc.count() > 0:
+            href = str(link_loc.get_attribute("href") or "").strip()
+            if not link_loc.is_visible():
+                # Expandir acordeón de Reportes (#ui-accordion-accordion-header-2)
+                acord_loc = page.locator(acord_rep_sel).first
+                if acord_loc.count() > 0:
+                    try:
+                        acord_cls = str(acord_loc.get_attribute("class") or "")
+                        if "ui-state-active" not in acord_cls.split():
+                            acord_loc.scroll_into_view_if_needed(timeout=3000)
+                            acord_loc.click(timeout=6000)
+                            page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+                # Expandir contenedores/submenús padre si el enlace sigue oculto
+                if not link_loc.is_visible():
+                    try:
+                        link_loc.evaluate(
+                            """el => {
+                                let cur = el.parentElement;
+                                while (cur && cur !== document.body) {
+                                    if (cur.tagName === 'LI') {
+                                        const toggle = cur.querySelector(':scope > a, :scope > span, :scope > div.hitarea');
+                                        if (toggle && toggle !== el) {
+                                            toggle.click();
+                                        }
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            }"""
+                        )
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+            if link_loc.is_visible():
+                print(f"  [Nav] Clic en menú Reportes -> '{menu_texto}' ({href or menu_href_sel})")
+                link_loc.scroll_into_view_if_needed(timeout=3000)
+                link_loc.click(timeout=10000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            elif href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                destino_url = urljoin(SIAF_ORIGIN, href)
+                print(f"  [Nav] Enlace en acordeón colapsado; abriendo href: {destino_url}")
+                page.goto(destino_url, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            else:
+                print(f"  [Nav] Abriendo URL directa: {url_directa}")
+                page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+        else:
+            print(f"  [Nav] Enlace '{menu_href_sel}' no encontrado en menú; abriendo URL directa: {url_directa}")
+            page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+
+    # Esperar a que #cboTipo y #btnExport estén visibles
+    page.locator(cbo_tipo_sel).first.wait_for(state="visible", timeout=15000)
+    page.locator(btn_export_sel).first.wait_for(state="visible", timeout=15000)
+
+    # 3) Seleccionar año en #cboAnioEjecucion
+    if anio_str:
+        seleccionar_combo_siaf(page, cbo_anio_sel, anio_str, obligatorio=False)
+
+    # 4) Seleccionar tipo en #cboTipo ('G' = Gasto, 'I' = Ingreso)
+    cands_tipo = ["Gasto", "GASTO"] if tipo_norm == "G" else ["Ingreso", "INGRESO"]
+    seleccionar_combo_siaf(
+        page,
+        cbo_tipo_sel,
+        tipo_norm,
+        candidatos_extra=cands_tipo,
+        obligatorio=True,
+    )
+
+    # 5) Capturar descarga al pulsar #btnExport (timeout 120s)
+    print(f"  [Reportes SIAF] Pulsando {btn_export_sel} y esperando descarga de {etiqueta_tipo}...")
+    with page.expect_download(timeout=120000) as download_info:
+        page.locator(btn_export_sel).first.click(timeout=10000)
+
+    download = download_info.value
+    suggested_name = str(download.suggested_filename or f"{etiqueta_tipo}.xls").strip()
+    ext = Path(suggested_name).suffix.lower() or ".xls"
+    if ext not in (".xls", ".xlsx", ".csv"):
+        ext = ".xls"
+
+    # 6) Guardar en datos/reportes_siaf/marco_presupuestal/ con timestamp + copia *_latest.xls
+    dest_dir = Path(carpeta_destino) if carpeta_destino is not None else WORK_DIRS["marco_presupuestal"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = timestamp_slug()
+    nombre_archivo = f"{etiqueta_tipo}_{ts}{ext}"
+    ruta_archivo = dest_dir / nombre_archivo
+    ruta_latest = dest_dir / f"{etiqueta_tipo}_latest{ext}"
+
+    download.save_as(str(ruta_archivo))
+    shutil.copy2(str(ruta_archivo), str(ruta_latest))
+
+    tamano_bytes = ruta_archivo.stat().st_size
+    descargado_at = datetime.datetime.now().isoformat()
+
+    print(
+        f"  [OK][Reportes SIAF] {nombre_archivo} guardado ({tamano_bytes:,} bytes)\n"
+        f"       Ruta  : {ruta_archivo}\n"
+        f"       Último: {ruta_latest}"
+    )
+
+    return {
+        "ok": True,
+        "tipo": tipo_norm,
+        "anio": anio_str,
+        "ruta_archivo": str(ruta_archivo),
+        "ruta_latest": str(ruta_latest),
+        "nombre_archivo": nombre_archivo,
+        "tamano_bytes": tamano_bytes,
+        "descargado_at": descargado_at,
+    }
+
+
+def ejecutar_descarga_reporte_cli(
+    selectores: Dict[str, Any],
+    tipo: str = "G",
+    anio: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ejecuta en modo CLI la descarga de ReporteGasto ('G') o ReporteIngreso ('I')."""
+    tipo_norm = str(tipo or "G").strip().upper()
+    etiqueta = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+    print(f"\n--- DESCARGA AUTOMÁTICA SIAF: {etiqueta} (tipo={tipo_norm}) ---")
+    if sync_playwright is None:
+        raise RuntimeError("Playwright no está instalado. Ejecute iniciar_gestor_opp.bat.")
+
+    with sync_playwright() as pw:
+        browser = lanzar_navegador_siaf(pw, headless=False)
+        context = browser.new_context(accept_downloads=True)
+        page = context.new_page()
+        print(f"Abriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+        input(">>> Inicie sesión en SIAF Web y presione ENTER para descargar el reporte... ")
+        res = descargar_reporte_siaf(page, tipo=tipo_norm, anio=anio, selectores=selectores)
+        browser.close()
+
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return res
+
+
 def descargar_reporte_individual(
     page: Page,
     clave_reporte: str,
@@ -4050,6 +4288,36 @@ def descargar_reporte_individual(
     mes: str,
     selectores: Dict[str, Any],
 ) -> Dict[str, Any]:
+    # Usar flujo calibrado Exportar Información Presupuestaria para Gasto / Marco / Ingreso
+    if clave_reporte in ("reporte_marco_presupuestal", "reporte_gastos", "reporte_ingresos"):
+        tipo_export = "I" if clave_reporte == "reporte_ingresos" else "G"
+        carpeta_key = (
+            "ingresos"
+            if clave_reporte == "reporte_ingresos"
+            else "marco_presupuestal"
+        )
+        res = descargar_reporte_siaf(
+            page,
+            tipo=tipo_export,
+            anio=anio,
+            carpeta_destino=WORK_DIRS.get(carpeta_key, WORK_DIRS["marco_presupuestal"]),
+            selectores=selectores,
+        )
+        nombre_map = {
+            "reporte_marco_presupuestal": "Marco Presupuestal (ReporteGasto)",
+            "reporte_gastos": "Reporte de Gastos (ReporteGasto)",
+            "reporte_ingresos": "Reporte de Ingresos (ReporteIngreso)",
+        }
+        return {
+            "reporte": clave_reporte,
+            "nombre": nombre_map.get(clave_reporte, clave_reporte),
+            "archivo": res["ruta_archivo"],
+            "nombre_archivo": res["nombre_archivo"],
+            "tamano_bytes": res["tamano_bytes"],
+            "estado": "OK",
+            "descargado_at": res["descargado_at"],
+        }
+
     reportes_map = selectores.get("reportes_siaf") or DEFAULT_REPORTES_CONFIG
     cfg = reportes_map.get(clave_reporte) or DEFAULT_REPORTES_CONFIG.get(clave_reporte)
     if not cfg:
@@ -4356,6 +4624,22 @@ def main() -> int:
         default="",
         help="Ruta directa al archivo lote_notas_siaf.json (ejecuta el flujo de notas directamente).",
     )
+    parser.add_argument(
+        "--descargar-reporte-gasto",
+        action="store_true",
+        help="Descarga ReporteGasto.xls (tipo='G') desde Exportar Información Presupuestaria de SIAF Web.",
+    )
+    parser.add_argument(
+        "--descargar-reporte-ingreso",
+        action="store_true",
+        help="Descarga ReporteIngreso.xls (tipo='I') desde Exportar Información Presupuestaria de SIAF Web.",
+    )
+    parser.add_argument(
+        "--anio",
+        type=str,
+        default="",
+        help="Ejercicio fiscal para descargas de reportes SIAF (por defecto el año vigente).",
+    )
     args = parser.parse_args()
 
     try:
@@ -4367,6 +4651,19 @@ def main() -> int:
     if args.calibrar:
         ejecutar_modo_calibracion(selectores)
         return 0
+
+    if args.descargar_reporte_gasto or args.descargar_reporte_ingreso:
+        tipo_cli = "I" if (args.descargar_reporte_ingreso and not args.descargar_reporte_gasto) else "G"
+        try:
+            ejecutar_descarga_reporte_cli(
+                selectores,
+                tipo=tipo_cli,
+                anio=args.anio.strip() or None,
+            )
+            return 0
+        except Exception as exc:
+            print(f"[ERROR] No se pudo descargar el reporte SIAF: {exc}")
+            return 1
 
     if args.lote or args.dry_run or args.forzar_etapa1:
         ejecutar_flujo_notas(
