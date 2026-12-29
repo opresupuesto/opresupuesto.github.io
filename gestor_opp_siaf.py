@@ -26,13 +26,14 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 
 try:
@@ -2094,14 +2095,406 @@ def _agregar_partida_en_submodal_etapa2(
     return used_fallback
 
 
+def _monto_entero_puro(valor: Any) -> str:
+    """Convierte cualquier monto numérico a cadena de entero puro (sin decimales ni separadores)."""
+    return str(int(round(float(valor or 0))))
+
+
+def _leer_marco_disponible_fila_grid_gasto(
+    page: Page,
+    grid_selector: str,
+    fila_loc: Locator,
+) -> Optional[float]:
+    """
+    Lee el valor numérico real de la columna 'Marco Disponible' para una fila de #gridGasto
+    usando los encabezados th[id] / aria-describedby de #gbox_gridGasto.
+    """
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+    try:
+        res = fila_loc.evaluate(
+            """(tr, gboxSel) => {
+                const normText = (s) =>
+                    String(s || '')
+                        .normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .replace(/\\s+/g, ' ')
+                        .trim()
+                        .toLowerCase();
+
+                const parseSiafNumber = (raw) => {
+                    let s = String(raw || '').trim();
+                    if (!s) return null;
+                    let neg = false;
+                    if (s.startsWith('(') && s.endsWith(')')) {
+                        neg = true;
+                        s = s.slice(1, -1).trim();
+                    }
+                    s = s.replace(/[\\u2212\\u2013\\u2014]/g, '-');
+                    s = s.replace(/S\\//gi, '').replace(/[\\s\\u00A0]/g, '');
+                    if (s.startsWith('-')) {
+                        neg = true;
+                        s = s.slice(1);
+                    } else if (s.endsWith('-')) {
+                        neg = true;
+                        s = s.slice(0, -1);
+                    }
+                    if (!s || !/[0-9]/.test(s)) return null;
+
+                    const hasComma = s.includes(',');
+                    const hasDot = s.includes('.');
+                    if (hasComma && hasDot) {
+                        if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                            s = s.replace(/\\./g, '').replace(',', '.');
+                        } else {
+                            s = s.replace(/,/g, '');
+                        }
+                    } else if (hasComma) {
+                        const parts = s.split(',');
+                        if (parts.length === 2 && parts[1].length <= 2) {
+                            s = parts[0] + '.' + parts[1];
+                        } else {
+                            s = s.replace(/,/g, '');
+                        }
+                    }
+                    const num = parseFloat(s);
+                    if (!Number.isFinite(num)) return null;
+                    return neg ? -Math.abs(num) : num;
+                };
+
+                let colId = '';
+                let colIdx = -1;
+                const gbox = document.querySelector(gboxSel);
+                if (gbox) {
+                    const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+                    // Prioridad 1: coincidencia explícita "marco disponible" / "marco disp"
+                    for (let i = 0; i < ths.length; i++) {
+                        const txt = normText(ths[i].textContent || '');
+                        const idLow = String(ths[i].id || '').toLowerCase();
+                        if (
+                            (txt.includes('marco') && (txt.includes('disponible') || txt.includes('disp'))) ||
+                            idLow.includes('marcodisp') ||
+                            idLow.includes('marco_disp') ||
+                            idLow.includes('saldomarco')
+                        ) {
+                            colId = String(ths[i].id || '');
+                            colIdx = i;
+                            break;
+                        }
+                    }
+                    // Prioridad 2: cualquier columna "disponible"
+                    if (colIdx < 0) {
+                        for (let i = 0; i < ths.length; i++) {
+                            const txt = normText(ths[i].textContent || '');
+                            const idLow = String(ths[i].id || '').toLowerCase();
+                            if (txt.includes('disponible') || idLow.includes('disponible') || idLow.includes('saldodisp')) {
+                                colId = String(ths[i].id || '');
+                                colIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                const tds = Array.from(tr.querySelectorAll('td'));
+                let cell = null;
+                if (colId) {
+                    cell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === colId) || null;
+                }
+                if (!cell) {
+                    cell = tds.find((td) => {
+                        const desc = String(td.getAttribute('aria-describedby') || '').toLowerCase();
+                        return (
+                            desc.includes('marcodisp') ||
+                            desc.includes('marco_disp') ||
+                            desc.includes('disponible') ||
+                            desc.includes('saldomarco') ||
+                            desc.includes('saldodisp')
+                        );
+                    }) || null;
+                }
+                if (!cell && colIdx >= 0 && colIdx < tds.length) {
+                    cell = tds[colIdx];
+                }
+                if (!cell) return null;
+                const val = parseSiafNumber(cell.textContent || '');
+                return val;
+            }""",
+            gbox_sel,
+        )
+        if res is None:
+            return None
+        return float(res)
+    except Exception:
+        return None
+
+
+def _inspeccionar_dialogo_alerta_etapa2(page: Page) -> Optional[Dict[str, str]]:
+    """
+    Verifica si existe un diálogo modal jQuery UI visible (div.ui-dialog:visible)
+    distinto del modal principal de Nota de Modificación Presupuestal.
+    """
+    try:
+        alerta = page.evaluate(
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                        return false;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+                const dlgs = Array.from(document.querySelectorAll('div.ui-dialog')).filter(isVisible);
+                for (let i = dlgs.length - 1; i >= 0; i--) {
+                    const dlg = dlgs[i];
+                    if (
+                        dlg.querySelector(
+                            '#gridGasto, #btnGuardarNotaModificatoria, #txtJustificacion, #gridGastoClasificador'
+                        )
+                    ) {
+                        continue;
+                    }
+                    const titleEl = dlg.querySelector('.ui-dialog-title');
+                    const contentEl = dlg.querySelector('.ui-dialog-content');
+                    const title = String(titleEl ? (titleEl.innerText || titleEl.textContent || '') : '')
+                        .replace(/\\s+/g, ' ')
+                        .trim();
+                    const body = String(
+                        contentEl ? (contentEl.innerText || contentEl.textContent || '') : (dlg.innerText || '')
+                    )
+                        .replace(/\\s+/g, ' ')
+                        .trim();
+                    if (title || body) {
+                        return { title: title || 'Alerta SIAF', body: body || title };
+                    }
+                }
+                return null;
+            }"""
+        )
+        return alerta if isinstance(alerta, dict) else None
+    except Exception:
+        return None
+
+
+def _es_alerta_marco_disponible(alerta: Optional[Dict[str, str]]) -> bool:
+    """Devuelve True si el diálogo SIAF corresponde a exceso sobre Marco Disponible."""
+    if not alerta:
+        return False
+    raw = f"{alerta.get('title', '')} {alerta.get('body', '')}"
+    norm = (
+        raw.lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    return "marco disponible" in norm and (
+        "menor o igual" in norm or "anulacion" in norm or "monto" in norm
+    )
+
+
+def _es_alerta_error_etapa2(alerta: Optional[Dict[str, str]]) -> bool:
+    """Devuelve True si el diálogo SIAF es de error o validación (y no una confirmación normal)."""
+    if not alerta:
+        return False
+    title_norm = (
+        str(alerta.get("title") or "")
+        .lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    body_norm = (
+        str(alerta.get("body") or "")
+        .lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    if re.search(r"(error|alerta|advertencia|validac)", title_norm):
+        return True
+    if re.search(
+        r"(debe ser|no puede|excede|insuficiente|invalido|supera|negativo|obligatorio|error|desbalance|no coinciden|diferencia|marco disponible)",
+        body_norm,
+    ):
+        return True
+    return False
+
+
+def _cerrar_alerta_aceptar_etapa2(page: Page, selectores: Dict[str, Any]) -> None:
+    """Cierra el diálogo de alerta visible en Etapa 2 haciendo clic en Aceptar."""
+    sel_aceptar = selectores.get("dialogos_jquery", {}).get(
+        "boton_aceptar_visible", "div.ui-dialog:visible button:has-text('Aceptar')"
+    )
+    try:
+        btn = page.locator(sel_aceptar).last
+        if btn.count() > 0 and btn.is_visible():
+            btn.click(timeout=5000)
+            page.wait_for_timeout(250)
+            return
+    except Exception:
+        pass
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=4000, obligatorio=False, selectores=selectores)
+    page.wait_for_timeout(250)
+
+
+def _fallar_por_error_siaf_etapa2(
+    page: Page,
+    req_code: str,
+    contexto: str,
+    alerta: Dict[str, str],
+) -> None:
+    """Captura pantalla y falla de inmediato con el texto exacto del diálogo de error SIAF."""
+    titulo = str(alerta.get("title") or "Error SIAF").strip()
+    cuerpo = str(alerta.get("body") or "").strip()
+    detalle_msg = f"{titulo}: {cuerpo}" if cuerpo and cuerpo.lower() != titulo.lower() else (cuerpo or titulo)
+    shot = WORK_DIRS["logs"] / f"error_etapa2_{sanitize_filename(req_code)}_{timestamp_slug()}.png"
+    try:
+        page.screenshot(path=str(shot), full_page=True)
+        print(f"  [LOG][Etapa 2] Captura de error SIAF guardada en: {shot}")
+    except Exception:
+        pass
+    print(f"  [ERROR][{contexto}] Diálogo SIAF detectado: {detalle_msg}")
+    raise RuntimeError(f"[{contexto}] SIAF devolvió error — {detalle_msg}")
+
+
+def _digitar_entero_grid_gasto(
+    page: Page,
+    fila_loc: Locator,
+    input_selector: str,
+    monto_entero: int,
+    etiqueta: str,
+) -> None:
+    """
+    Digita un entero puro en una celda de #gridGasto limpiando explícitamente el '0' inicial:
+      click() -> Control+A -> Backspace -> fill(monto_str) -> verifica input_value == monto_str -> Tab.
+    """
+    monto_str = _monto_entero_puro(monto_entero)
+    inp = fila_loc.locator(input_selector).first
+    inp.scroll_into_view_if_needed(timeout=3000)
+
+    for intento in range(2):
+        inp.click(timeout=5000)
+        inp.press("Control+A")
+        inp.press("Backspace")
+        inp.fill(monto_str)
+        actual = str(inp.input_value(timeout=3000) or "").strip()
+        if actual == monto_str:
+            break
+        if intento == 1:
+            # Respaldo directo si la máscara del input dejó restos del '0' inicial
+            inp.evaluate(
+                """(el, val) => {
+                    el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }""",
+                monto_str,
+            )
+            actual = str(inp.input_value(timeout=3000) or "").strip()
+            if actual != monto_str:
+                raise RuntimeError(
+                    f"[{etiqueta}] No se pudo fijar el entero '{monto_str}' en '{input_selector}' "
+                    f"(valor leído: '{actual}')."
+                )
+
+    try:
+        inp.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+    except Exception:
+        pass
+
+    inp.press("Tab")
+    page.wait_for_timeout(250)
+    try:
+        page.wait_for_function(
+            "() => !window.jQuery || window.jQuery.active === 0",
+            timeout=2500,
+        )
+    except Exception:
+        pass
+    page.wait_for_timeout(120)
+
+
+def confirmar_continuar_ajuste_cli(resumen_ajuste: Dict[str, Any]) -> bool:
+    """
+    Respaldo en consola (sin GUI): imprime el desglose completo por partida del ajuste
+    de saldo SIAF y consulta al operador si desea continuar con Verificación, Aprobación y PCA.
+    """
+    nro_nota = resumen_ajuste.get("nro_nota_siaf") or "S/N"
+    req_code = resumen_ajuste.get("numero_requerimiento") or "S/N"
+    rubro_cod = resumen_ajuste.get("rubro_cod") or ""
+    motivo = resumen_ajuste.get("motivo") or ""
+    m_plan = int(round(float(resumen_ajuste.get("monto_planificado") or 0)))
+    m_grab = int(round(float(resumen_ajuste.get("monto_grabado") or 0)))
+    m_dif = int(round(float(resumen_ajuste.get("diferencia_total") or (m_plan - m_grab))))
+    anuls = resumen_ajuste.get("anulaciones_ajustadas") or []
+    creds = resumen_ajuste.get("creditos_ajustados") or []
+
+    print("\n" + "=" * 78)
+    print(f"  PAUSA PREVIA A VERIFICACIÓN — NOTA SIAF N.° {nro_nota} (ESTADO: PENDIENTE)")
+    print("=" * 78)
+    print(f"  Requerimiento : {req_code} | Rubro: {rubro_cod}")
+    print(f"  Motivo        : {motivo}")
+    print("-" * 78)
+    print(
+        f"  RESUMEN       : Planificado = S/ {m_plan:,} | "
+        f"Grabado = S/ {m_grab:,} | Diferencia faltante = S/ {m_dif:,}"
+    )
+
+    print("\n  [DIFERENCIA HALLADA EN ANULACIÓN]")
+    print("  Meta | Clasificador | Planificado | Disponible SIAF | Aplicado | Diferencia")
+    print("  " + "-" * 74)
+    for item in anuls:
+        alerta_txt = " [Alerta SIAF]" if item.get("disparo_alerta_siaf") else ""
+        print(
+            f"  {item.get('sec_func', '')} | {item.get('clasificador_cod', '')} | "
+            f"S/ {int(item.get('planificado', 0)):,} | "
+            f"S/ {float(item.get('disponible_siaf', 0)):,.2f} | "
+            f"S/ {int(item.get('aplicado', 0)):,} | "
+            f"S/ {int(item.get('diferencia', 0)):,}{alerta_txt}"
+        )
+
+    print("\n  [AJUSTE APLICADO EN CRÉDITO]")
+    print("  Meta | Clasificador | Planificado | Grabado | Reducción")
+    print("  " + "-" * 74)
+    for item in creds:
+        print(
+            f"  {item.get('sec_func', '')} | {item.get('clasificador_cod', '')} | "
+            f"S/ {int(item.get('planificado', 0)):,} | "
+            f"S/ {int(item.get('aplicado', 0)):,} | "
+            f"S/ {int(item.get('reduccion', 0)):,}"
+        )
+    print("=" * 78)
+
+    resp = input(
+        "  ¿Desea continuar (Verificar, Aprobar y Priorización PCA)? [s/N]: "
+    ).strip().lower()
+    return resp in ("s", "si", "sí", "y", "yes")
+
+
 def ejecutar_etapa2_nota_modificacion(
     page: Page,
     nota: Dict[str, Any],
     selectores: Dict[str, Any],
     dry_run: bool = False,
+    confirmar_continuar_ajuste: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    on_resumen_ajuste: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
-    Etapa 2: Nota de Modificación Presupuestal (notaModificacionUE) + Verificación obligatoria.
+    Etapa 2: Nota de Modificación Presupuestal (notaModificacionUE) + Verificación.
+      - Digitación entera estricta en #gridGasto (limpiando el '0' inicial).
+      - Anulaciones primero verificando Marco Disponible real en SIAF y ajustando al tope entero
+        cuando el saldo sea menor (o ante alerta de saldo insuficiente).
+      - Créditos después recalculando el faltante en orden inverso (últimas partidas primero).
+      - Si hubo ajuste de saldo, graba en PENDIENTE, captura nro_nota_siaf y solicita
+        confirmación al operador ANTES de ejecutar el check de Verificación.
     Retorna (nro_nota_siaf, detalle_etapa2).
     """
     cfg = selectores["etapa2_nota_modificacion"]
@@ -2112,6 +2505,7 @@ def ejecutar_etapa2_nota_modificacion(
     tipo_mod = str(nota.get("tipo_modificacion") or "003").strip()
     rubro_cod = str(nota.get("rubro_cod") or "").strip()
     justificacion = str(nota.get("justificacion") or "").strip().upper()
+    req_code = str(nota.get("numero_requerimiento") or nota.get("requerimiento_id") or "S/N").strip()
     detalle = nota.get("detalle_gasto") or []
 
     print(
@@ -2151,13 +2545,196 @@ def ejecutar_etapa2_nota_modificacion(
         if used_fb:
             fallbacks_ejecutados.append(f"{sf}:{clasif}")
 
-    # Ingresar montos de anulación y crédito en #gridGasto
-    partidas_llenadas: List[Dict[str, Any]] = []
-    for linea in detalle:
+    # =========================================================================
+    # FASE 1 EN #gridGasto: PROCESAR PRIMERO TODAS LAS ANULACIONES (anulacion > 0)
+    # =========================================================================
+    hubo_ajuste_saldo = False
+    anulaciones_ajustadas: List[Dict[str, Any]] = []
+    anulaciones_reales_por_idx: Dict[int, int] = {}
+    total_anulado_planeado = 0
+    total_anulado_real = 0
+
+    for idx_l, linea in enumerate(detalle):
+        anulacion_plan = int(round(float(linea.get("anulacion") or 0)))
+        if anulacion_plan <= 0:
+            continue
+        total_anulado_planeado += anulacion_plan
         sf = str(linea.get("sec_func") or "").strip().zfill(4)
         clasif = str(linea.get("clasificador_cod") or "").strip()
-        anulacion = float(linea.get("anulacion") or 0)
-        credito = float(linea.get("credito") or 0)
+
+        fila_gasto = buscar_fila_jqgrid(
+            page,
+            cfg["grid_gasto"],
+            clasificador_cod=clasif,
+            sec_func=sf,
+        )
+        if fila_gasto is None:
+            if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
+                anulaciones_reales_por_idx[idx_l] = anulacion_plan
+                total_anulado_real += anulacion_plan
+                continue
+            raise RuntimeError(
+                f"[Etapa 2] No se ubicó la fila de anulación Meta {sf} / {clasif} en {cfg['grid_gasto']}."
+            )
+
+        marco_disp = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+        max_disp = max(0, int(math.floor(marco_disp))) if marco_disp is not None else None
+        disparo_alerta = False
+        aplicado = anulacion_plan
+
+        if max_disp is not None and anulacion_plan > max_disp:
+            hubo_ajuste_saldo = True
+            aplicado = max_disp
+            print(
+                f"  [AJUSTE SALDO][Etapa 2] Meta {sf} / {clasif}: "
+                f"Planificado={anulacion_plan} > Marco Disponible SIAF={marco_disp:.2f} "
+                f"(tope entero={max_disp}). Digitando {aplicado}."
+            )
+            _digitar_entero_grid_gasto(
+                page,
+                fila_gasto,
+                cfg["input_anulacion"],
+                aplicado,
+                etiqueta=f"Etapa 2 Anulación ajustada {sf}/{clasif}",
+            )
+            alerta = _inspeccionar_dialogo_alerta_etapa2(page)
+            if alerta:
+                if _es_alerta_marco_disponible(alerta):
+                    disparo_alerta = True
+                    _cerrar_alerta_aceptar_etapa2(page, selectores)
+                    marco_disp_re = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+                    if marco_disp_re is not None:
+                        marco_disp = marco_disp_re
+                        aplicado = max(0, int(math.floor(marco_disp_re)))
+                    _digitar_entero_grid_gasto(
+                        page,
+                        fila_gasto,
+                        cfg["input_anulacion"],
+                        aplicado,
+                        etiqueta=f"Etapa 2 Reintento Anulación {sf}/{clasif}",
+                    )
+                    alerta2 = _inspeccionar_dialogo_alerta_etapa2(page)
+                    if alerta2:
+                        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta2)
+                else:
+                    _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta)
+
+            anulaciones_ajustadas.append(
+                {
+                    "sec_func": sf,
+                    "clasificador_cod": clasif,
+                    "planificado": anulacion_plan,
+                    "disponible_siaf": round(float(marco_disp or 0.0), 2),
+                    "aplicado": aplicado,
+                    "diferencia": anulacion_plan - aplicado,
+                    "disparo_alerta_siaf": disparo_alerta,
+                }
+            )
+        else:
+            _digitar_entero_grid_gasto(
+                page,
+                fila_gasto,
+                cfg["input_anulacion"],
+                anulacion_plan,
+                etiqueta=f"Etapa 2 Anulación {sf}/{clasif}",
+            )
+            alerta = _inspeccionar_dialogo_alerta_etapa2(page)
+            if alerta:
+                if _es_alerta_marco_disponible(alerta):
+                    disparo_alerta = True
+                    hubo_ajuste_saldo = True
+                    print(
+                        f"  [ALERTA SIAF][Etapa 2] {alerta.get('body', '')} "
+                        f"en Meta {sf} / {clasif}. Cerrando diálogo y ajustando a Marco Disponible..."
+                    )
+                    _cerrar_alerta_aceptar_etapa2(page, selectores)
+                    marco_disp_re = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+                    if marco_disp_re is not None:
+                        marco_disp = marco_disp_re
+                    disp_num = float(marco_disp) if marco_disp is not None else 0.0
+                    aplicado = max(0, int(math.floor(disp_num)))
+                    _digitar_entero_grid_gasto(
+                        page,
+                        fila_gasto,
+                        cfg["input_anulacion"],
+                        aplicado,
+                        etiqueta=f"Etapa 2 Anulación post-alerta {sf}/{clasif}",
+                    )
+                    alerta2 = _inspeccionar_dialogo_alerta_etapa2(page)
+                    if alerta2:
+                        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación post-alerta", alerta2)
+                    anulaciones_ajustadas.append(
+                        {
+                            "sec_func": sf,
+                            "clasificador_cod": clasif,
+                            "planificado": anulacion_plan,
+                            "disponible_siaf": round(disp_num, 2),
+                            "aplicado": aplicado,
+                            "diferencia": anulacion_plan - aplicado,
+                            "disparo_alerta_siaf": True,
+                        }
+                    )
+                else:
+                    _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta)
+
+        anulaciones_reales_por_idx[idx_l] = aplicado
+        total_anulado_real += aplicado
+
+    if total_anulado_planeado > 0 and total_anulado_real <= 0:
+        raise RuntimeError(
+            f"[Etapa 2] Sin saldo disponible en SIAF para anular en {req_code} (Rubro {rubro_cod}): "
+            f"total_anulado_real=0 de S/ {total_anulado_planeado} planificados."
+        )
+
+    # =========================================================================
+    # FASE 2 EN #gridGasto: RECALCULAR CRÉDITOS (DESDE ÚLTIMAS PARTIDAS) Y DIGITAR
+    # =========================================================================
+    creditos_indices = [
+        idx_l
+        for idx_l, linea in enumerate(detalle)
+        if int(round(float(linea.get("credito") or 0))) > 0
+    ]
+    total_credito_planeado = sum(
+        int(round(float(detalle[i].get("credito") or 0))) for i in creditos_indices
+    )
+    creditos_reales_por_idx: Dict[int, int] = {
+        i: int(round(float(detalle[i].get("credito") or 0))) for i in creditos_indices
+    }
+    creditos_ajustados: List[Dict[str, Any]] = []
+
+    faltante = total_credito_planeado - total_anulado_real
+    if faltante > 0:
+        restante = faltante
+        for idx_c in reversed(creditos_indices):
+            if restante <= 0:
+                break
+            plan_c = creditos_reales_por_idx[idx_c]
+            reduccion = min(plan_c, restante)
+            aplicado_c = plan_c - reduccion
+            creditos_reales_por_idx[idx_c] = aplicado_c
+            restante -= reduccion
+
+            sf_c = str(detalle[idx_c].get("sec_func") or "").strip().zfill(4)
+            clasif_c = str(detalle[idx_c].get("clasificador_cod") or "").strip()
+            creditos_ajustados.append(
+                {
+                    "sec_func": sf_c,
+                    "clasificador_cod": clasif_c,
+                    "planificado": plan_c,
+                    "aplicado": aplicado_c,
+                    "reduccion": reduccion,
+                }
+            )
+            print(
+                f"  [AJUSTE CRÉDITO][Etapa 2] Meta {sf_c} / {clasif_c}: "
+                f"Planificado={plan_c} -> Grabado={aplicado_c} (Reducción={reduccion})."
+            )
+
+    for idx_c in creditos_indices:
+        linea = detalle[idx_c]
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        monto_c = creditos_reales_por_idx[idx_c]
 
         fila_gasto = buscar_fila_jqgrid(
             page,
@@ -2169,34 +2746,58 @@ def ejecutar_etapa2_nota_modificacion(
             if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
                 continue
             raise RuntimeError(
-                f"[Etapa 2] No se ubicó la fila Meta {sf} / {clasif} en {cfg['grid_gasto']}."
+                f"[Etapa 2] No se ubicó la fila de crédito Meta {sf} / {clasif} en {cfg['grid_gasto']}."
             )
 
-        if anulacion > 0:
-            inp_a = fila_gasto.locator(cfg["input_anulacion"]).first
-            inp_a.scroll_into_view_if_needed(timeout=3000)
-            inp_a.fill(str(int(round(anulacion))))
-            inp_a.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        _digitar_entero_grid_gasto(
+            page,
+            fila_gasto,
+            cfg["input_credito"],
+            monto_c,
+            etiqueta=f"Etapa 2 Crédito {sf}/{clasif}",
+        )
+        alerta_c = _inspeccionar_dialogo_alerta_etapa2(page)
+        if alerta_c:
+            _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Crédito", alerta_c)
 
-        if credito > 0:
-            inp_c = fila_gasto.locator(cfg["input_credito"]).first
-            inp_c.scroll_into_view_if_needed(timeout=3000)
-            inp_c.fill(str(int(round(credito))))
-            inp_c.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+    # Verificar cuadre exacto: sum(anulaciones_reales) == sum(creditos_reales) == total_anulado_real
+    suma_anulaciones_reales = sum(anulaciones_reales_por_idx.values())
+    suma_creditos_reales = sum(creditos_reales_por_idx.values())
+    if suma_anulaciones_reales != suma_creditos_reales or suma_anulaciones_reales != total_anulado_real:
+        raise RuntimeError(
+            f"[Etapa 2] Descuadre en #gridGasto: Anulaciones={suma_anulaciones_reales}, "
+            f"Créditos={suma_creditos_reales}, Total Anulado Real={total_anulado_real}."
+        )
 
+    partidas_llenadas: List[Dict[str, Any]] = []
+    detalle_gasto_ajustado: List[Dict[str, Any]] = []
+    for idx_l, linea in enumerate(detalle):
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        a_real = anulaciones_reales_por_idx.get(idx_l, 0)
+        c_real = creditos_reales_por_idx.get(idx_l, 0)
         partidas_llenadas.append(
             {
                 "sec_func": sf,
                 "clasificador_cod": clasif,
-                "anulacion": int(round(anulacion)),
-                "credito": int(round(credito)),
+                "anulacion": a_real,
+                "credito": c_real,
             }
         )
+        if a_real > 0 or c_real > 0:
+            nueva_linea = dict(linea)
+            nueva_linea["anulacion"] = a_real
+            nueva_linea["credito"] = c_real
+            detalle_gasto_ajustado.append(nueva_linea)
 
     if dry_run:
         print("\n  [DRY-RUN][Etapa 2] Formulario y grilla #gridGasto validados correctamente:")
         print(f"    Cabecera: Año={anio} | Entidad={entidad} | Tipo={tipo_mod} | Rubro={rubro_cod} | Mes={mes} | Fecha={fecha}")
         print(f"    Justificación: {justificacion}")
+        print(
+            f"    Totales: Planificado={total_anulado_planeado} | Real={total_anulado_real} "
+            f"| Ajuste saldo={'SI' if hubo_ajuste_saldo else 'NO'}"
+        )
         for p_item in partidas_llenadas:
             print(
                 f"    - Meta {p_item['sec_func']} | {p_item['clasificador_cod']} | "
@@ -2205,18 +2806,34 @@ def ejecutar_etapa2_nota_modificacion(
         print("  [DRY-RUN][Etapa 2] Detenido justo antes de #btnGuardarNotaModificatoria (Grabar) y Verificación.\n")
         return "", {
             "dry_run": True,
+            "hubo_ajuste_saldo": hubo_ajuste_saldo,
+            "anulaciones_ajustadas": anulaciones_ajustadas,
+            "creditos_ajustados": creditos_ajustados,
             "partidas_llenadas": partidas_llenadas,
             "fallbacks_etapa1": fallbacks_ejecutados,
         }
 
-    # Modo normal: Grabar nota y confirmar diálogos visibles
+    # Modo normal: Grabar nota en estado PENDIENTE y confirmar diálogos visibles
+    alerta_pre = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_pre and _es_alerta_error_etapa2(alerta_pre):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Pre-Grabado", alerta_pre)
+
     page.locator(cfg["btn_grabar_nota"]).first.click(timeout=10000)
+    page.wait_for_timeout(350)
+    alerta_post_save = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_post_save and _es_alerta_error_etapa2(alerta_post_save):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Al Grabar", alerta_post_save)
+
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    page.wait_for_timeout(300)
+    alerta_post_ok = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_post_ok and _es_alerta_error_etapa2(alerta_post_ok):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Confirmación Grabar", alerta_post_ok)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=False, selectores=selectores)
     esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
 
-    # Paso obligatorio de Verificación en la pantalla principal
-    print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE) para Verificación...")
+    # Ubicar nota recién creada en estado PENDIENTE y capturar N° Nota ANTES del check de Verificación
+    print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE)...")
     seleccionar_combo_siaf(page, cfg["mes_filtro"], mes, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["tipo_filtro"], tipo_mod, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["estado_filtro"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
@@ -2234,6 +2851,62 @@ def ejecutar_etapa2_nota_modificacion(
     if not nro_nota:
         raise RuntimeError(
             f"[Etapa 2] No se pudo extraer el N° Nota de la fila en #gridNotaModificatoria: {texto_fila}"
+        )
+
+    resumen_ajuste: Optional[Dict[str, Any]] = None
+    continuar_aprobacion: Optional[bool] = None
+
+    if hubo_ajuste_saldo:
+        resumen_ajuste = {
+            "nro_nota_siaf": nro_nota,
+            "numero_requerimiento": req_code,
+            "rubro_cod": rubro_cod,
+            "motivo": (
+                "Se detuvo antes de la Verificación porque SIAF presentó un Marco Disponible "
+                "menor al planificado (o disparó la alerta de saldo insuficiente) al registrar la anulación."
+            ),
+            "monto_planificado": total_anulado_planeado,
+            "monto_grabado": total_anulado_real,
+            "diferencia_total": total_anulado_planeado - total_anulado_real,
+            "anulaciones_ajustadas": anulaciones_ajustadas,
+            "creditos_ajustados": creditos_ajustados,
+        }
+        print(
+            f"  [PAUSA][Etapa 2] Nota N° {nro_nota} grabada en PENDIENTE con ajuste de saldo "
+            f"(Planificado={total_anulado_planeado}, Grabado={total_anulado_real}, "
+            f"Diferencia={total_anulado_planeado - total_anulado_real}). Esperando confirmación del operador..."
+        )
+        if on_resumen_ajuste is not None:
+            try:
+                on_resumen_ajuste(resumen_ajuste)
+            except Exception as exc_cb:
+                print(f"  [AVISO][Etapa 2] No se pudo persistir resumen_ajuste previo a pausa: {exc_cb}")
+
+        cb_confirmar = confirmar_continuar_ajuste or confirmar_continuar_ajuste_cli
+        continuar_aprobacion = bool(cb_confirmar(resumen_ajuste))
+
+        if not continuar_aprobacion:
+            print(
+                f"  [DETENIDO][Etapa 2] El operador eligió dejar la Nota N° {nro_nota} en PENDIENTE "
+                "(sin Verificación, sin Etapa 3 y sin Etapa 4)."
+            )
+            return nro_nota, {
+                "dry_run": False,
+                "nro_nota_siaf": nro_nota,
+                "estado_post_etapa2": "PENDIENTE",
+                "hubo_ajuste_saldo": True,
+                "continuar_aprobacion": False,
+                "resumen_ajuste": resumen_ajuste,
+                "partidas_llenadas": partidas_llenadas,
+                "fallbacks_etapa1": fallbacks_ejecutados,
+            }
+
+        # El operador decidió continuar: actualizar detalle_gasto y monto_total en memoria para Etapa 4 (PCA)
+        nota["detalle_gasto"] = detalle_gasto_ajustado
+        nota["monto_total"] = total_anulado_real
+        print(
+            f"  [OK][Etapa 2] Operador confirmó continuar con monto grabado S/ {total_anulado_real:,}. "
+            "Actualizando detalle en memoria y ejecutando Verificación..."
         )
 
     print(f"  [OK][Etapa 2] Nota creada con N° {nro_nota}. Ejecutando Verificación obligatoria...")
@@ -2263,13 +2936,19 @@ def ejecutar_etapa2_nota_modificacion(
         )
 
     print(f"  [OK][Etapa 2] Nota N° {nro_nota} verificada correctamente (VERIFICADO).")
-    return nro_nota, {
+    resultado_e2: Dict[str, Any] = {
         "dry_run": False,
         "nro_nota_siaf": nro_nota,
         "estado_post_etapa2": "VERIFICADO",
+        "hubo_ajuste_saldo": hubo_ajuste_saldo,
         "partidas_llenadas": partidas_llenadas,
         "fallbacks_etapa1": fallbacks_ejecutados,
     }
+    if resumen_ajuste is not None:
+        resultado_e2["resumen_ajuste"] = resumen_ajuste
+    if continuar_aprobacion is not None:
+        resultado_e2["continuar_aprobacion"] = continuar_aprobacion
+    return nro_nota, resultado_e2
 
 
 def _ubicar_nota_reciente_en_grid(
@@ -3252,12 +3931,30 @@ def ejecutar_flujo_notas(
                     page, nota, selectores, forzar_etapa1=forzar_etapa1, dry_run=dry_run
                 )
 
-                # Etapa 2: Nota 003 + Verificación
+                # Etapa 2: Nota 003 (+ pausa antes de Verificación si hubo ajuste de saldo)
+                def _guardar_resumen_ajuste_cli(resumen: Dict[str, Any]) -> None:
+                    registro["nro_nota_siaf"] = str(resumen.get("nro_nota_siaf") or "")
+                    registro["resumen_ajuste"] = resumen
+                    _guardar_json_log(
+                        log_path,
+                        {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados + [registro]},
+                    )
+
                 nro_nota, info_e2 = ejecutar_etapa2_nota_modificacion(
-                    page, nota, selectores, dry_run=dry_run
+                    page,
+                    nota,
+                    selectores,
+                    dry_run=dry_run,
+                    confirmar_continuar_ajuste=confirmar_continuar_ajuste_cli,
+                    on_resumen_ajuste=_guardar_resumen_ajuste_cli,
                 )
                 registro["nro_nota_siaf"] = nro_nota
                 registro["etapa2"] = info_e2
+                registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
+                if info_e2.get("resumen_ajuste") is not None:
+                    registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
+                if "continuar_aprobacion" in info_e2:
+                    registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
 
                 if dry_run:
                     registro["etapa3"] = ejecutar_etapa3_aprobacion(
@@ -3267,6 +3964,12 @@ def ejecutar_flujo_notas(
                         page, nota, selectores, dry_run=True
                     )
                     registro["estado_siaf"] = "DRY_RUN_OK"
+                elif info_e2.get("continuar_aprobacion") is False:
+                    registro["continuar_aprobacion"] = False
+                    registro["estado_siaf"] = "REGISTRADO_SIAF"
+                    registro["api_sync"] = reportar_a_gestor_opp(
+                        api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
+                    )
                 else:
                     estado_final = "APROBADO_SIAF"
                     try:
