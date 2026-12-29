@@ -102,5 +102,13 @@
     "input_incremento": "input[name='incremento']",
     "input_disminucion": "input[name='disminucion']",
     "modal_btn_grabar": "#btnGuardar"
+  },
+  "exportar_informacion_presupuestaria": {
+    "menu_href": "a[href*='opcion=16232']",
+    "menu_texto": "Exportar Información Presupuestaria",
+    "url_parcial": "privado/reportes/certificacion/informacionPresupuestaria",
+    "cbo_anio": "#cboAnioEjecucion",
+    "cbo_tipo": "#cboTipo",
+    "btn_exportar": "#btnExport"
   }
 }

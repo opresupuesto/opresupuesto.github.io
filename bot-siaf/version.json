@@ -1,0 +1,7 @@
+{
+  "app_version": "2.0.0",
+  "core_exe_version": "2.0.0",
+  "released_at": "2026-12-29T00:00:00Z",
+  "notes": "Instalación fija configurable en C:\\Gestor_OPP_SIAF, actualización interna automática, sincronización de ReporteGasto.xls desde SIAF Web y mejoras de Etapa 2/Etapa 4.",
+  "update_manifest_url_default": "https://github.com/opresupuesto/opresupuesto.github.io/releases/download/desktop-latest/version.json"
+}

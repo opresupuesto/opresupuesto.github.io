@@ -22,12 +22,16 @@ Interfaz gráfica independiente en Python (tkinter + ttk) con:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import hmac
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 if getattr(sys, "frozen", False):
     _EXEC_DIR = Path(sys.executable).resolve().parent
     _BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", _EXEC_DIR))
-    for _p in (str(_EXEC_DIR), str(_BUNDLE_DIR)):
+    for _p in (str(_EXEC_DIR / "app"), str(_EXEC_DIR), str(_BUNDLE_DIR)):
         if _p not in sys.path:
             sys.path.insert(0, _p)
 else:
@@ -47,6 +51,7 @@ else:
         sys.path.insert(0, str(_SCRIPT_DIR))
 
 import gestor_opp_siaf as siaf_core  # noqa: E402
+import gestor_opp_updater as updater  # noqa: E402
 
 try:
     import tkinter as tk
@@ -209,10 +214,11 @@ def _notificar_instancia_existente(oculto: bool = False) -> bool:
     http://127.0.0.1:8765/api/health. Si existe y no se invocó con --oculto, envía
     POST /api/mostrar para restaurar su ventana y retorna True para salir sin duplicar.
     """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     health_url = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}/api/health"
     try:
         req = urllib.request.Request(health_url, method="GET")
-        with urllib.request.urlopen(req, timeout=0.6) as resp:
+        with opener.open(req, timeout=0.6) as resp:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8") or "{}")
@@ -230,7 +236,7 @@ def _notificar_instancia_existente(oculto: bool = False) -> bool:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(show_req, timeout=0.8):
+            with opener.open(show_req, timeout=0.8):
                 pass
         except Exception:
             pass
@@ -238,14 +244,196 @@ def _notificar_instancia_existente(oculto: bool = False) -> bool:
 
 
 # ============================================================================
+# GESTOR DE SESIÓN REUTILIZABLE DE NAVEGADOR SIAF WEB (CHROME / EDGE)
+# ============================================================================
+
+class SiafSessionManager:
+    """
+    Mantiene una sesión reutilizable de Chrome/Edge en SIAF Web dentro de un único
+    hilo dedicado (requisito de Playwright sync_api) para evitar pedir login/captcha
+    en cada descarga consecutiva de reportes.
+    """
+
+    def __init__(self) -> None:
+        self._tasks: "queue.Queue[Optional[Tuple[Callable[[Any], Any], Callable[[str], bool], Dict[str, Any], threading.Event]]]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+
+    def _ensure_worker_thread(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="GestorOppSiafSession",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _is_page_logged_in(self) -> bool:
+        if self._page is None:
+            return False
+        try:
+            if self._page.is_closed():
+                return False
+            url_low = (self._page.url or "").lower()
+            if not url_low or "siafadmapp" not in url_low or "/login" in url_low:
+                return False
+            # Confirmar que existe algún control propio de sesión iniciada
+            has_shell = (
+                self._page.locator(
+                    "#rol, #ui-accordion-accordion-header-0, #ui-accordion-accordion-header-2, #cboAnioEjecucion, #cboTipo"
+                ).count()
+                > 0
+            )
+            return has_shell
+        except Exception:
+            return False
+
+    def _close_browser_internal(self) -> None:
+        for obj in (self._context, self._browser):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self._page = None
+        self._context = None
+        self._browser = None
+
+    def _ensure_page_ready(self, login_prompt_cb: Callable[[str], bool]) -> Any:
+        if siaf_core.sync_playwright is None:
+            raise RuntimeError(
+                "Playwright no está instalado en este equipo. Ejecute iniciar_gestor_opp.bat."
+            )
+
+        if self._is_page_logged_in():
+            print("[INFO] Reutilizando sesión activa de Chrome/Edge en SIAF Web.")
+            try:
+                self._page.bring_to_front()
+            except Exception:
+                pass
+            return self._page
+
+        self._close_browser_internal()
+        if self._pw is None:
+            self._pw = siaf_core.sync_playwright().start()
+
+        self._browser = siaf_core.lanzar_navegador_siaf(self._pw, headless=False)
+        self._context = self._browser.new_context(accept_downloads=True)
+        self._page = self._context.new_page()
+        print(f"[INFO] Abriendo SIAF Web para iniciar sesión: {siaf_core.DEFAULT_LOGIN_URL}")
+        self._page.goto(siaf_core.DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+
+        ok_login = login_prompt_cb(
+            "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana de Chrome/Edge "
+            "y haga clic en Continuar para descargar el reporte automáticamente.\n\n"
+            "La ventana permanecerá abierta para reutilizar la sesión en próximas sincronizaciones."
+        )
+        if not ok_login:
+            self._close_browser_internal()
+            raise RuntimeError("Operación cancelada por el usuario antes de iniciar sesión en SIAF Web.")
+
+        return self._page
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._tasks.get()
+            if item is None:
+                self._close_browser_internal()
+                if self._pw is not None:
+                    try:
+                        self._pw.stop()
+                    except Exception:
+                        pass
+                    self._pw = None
+                break
+
+            task_fn, login_prompt_cb, holder, done_ev = item
+            try:
+                page = self._ensure_page_ready(login_prompt_cb)
+                holder["result"] = task_fn(page)
+            except Exception as exc:
+                holder["error"] = exc
+            finally:
+                done_ev.set()
+
+    def run_with_page(
+        self,
+        task_fn: Callable[[Any], Any],
+        login_prompt_cb: Callable[[str], bool],
+        timeout: float = 300.0,
+    ) -> Any:
+        self._ensure_worker_thread()
+        holder: Dict[str, Any] = {}
+        done_ev = threading.Event()
+        self._tasks.put((task_fn, login_prompt_cb, holder, done_ev))
+        finished = done_ev.wait(timeout=timeout)
+        if not finished:
+            raise TimeoutError(
+                "Tiempo de espera agotado al ejecutar la descarga en SIAF Web."
+            )
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("result")
+
+    def close(self) -> None:
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            self._tasks.put(None)
+            try:
+                t.join(timeout=3.0)
+            except Exception:
+                pass
+
+
+# ============================================================================
 # ESTADO COMPARTIDO + PUENTE HTTP LOCAL UNIVERSAL (127.0.0.1:8765)
 # ============================================================================
 
 class BridgeState:
-    """Mantiene la cola y el session_token únicamente en memoria RAM."""
+    """Mantiene la cola, el estado de actualización y el session_token únicamente en memoria RAM."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        install_dir: Optional[Path] = None,
+        config: Optional[Dict[str, Any]] = None,
+        instance_token: str = "",
+    ) -> None:
         self.lock = threading.Lock()
+        self.install_dir: Path = (
+            Path(install_dir) if install_dir is not None else updater.resolve_runtime_install_dir()
+        )
+        self.config: Dict[str, Any] = (
+            dict(config) if config is not None else updater.read_config(self.install_dir)
+        )
+        self.instance_token: str = (
+            instance_token or updater.ensure_instance_token(self.install_dir)
+        )
+        self.update_status: Dict[str, Any] = {
+            "ok": False,
+            "update_available": False,
+            "mode": "none",
+            "current_app_version": str(
+                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            ),
+            "current_core_version": str(
+                self.config.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION
+            ),
+            "latest_app_version": str(
+                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            ),
+            "latest_core_version": str(
+                self.config.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION
+            ),
+            "notes": "",
+            "manifest": None,
+        }
         self.notas: List[Dict[str, Any]] = []
         self.api_url: str = ""
         self.target_url: str = siaf_core.DEFAULT_LOGIN_URL
@@ -253,16 +441,56 @@ class BridgeState:
         self.busy: bool = False
         self.on_lote_received: Optional[Callable[[int], None]] = None
         self.on_show_requested: Optional[Callable[[], None]] = None
+        self.on_download_reporte: Optional[
+            Callable[[str, Optional[str]], Tuple[int, Dict[str, Any]]]
+        ] = None
+        self.on_check_update: Optional[Callable[[], Dict[str, Any]]] = None
+        self.on_apply_update: Optional[Callable[[], Tuple[int, Dict[str, Any]]]] = None
+        self.on_shutdown_requested: Optional[Callable[[], None]] = None
+
+    def set_config(self, cfg: Dict[str, Any]) -> None:
+        with self.lock:
+            self.config = dict(cfg)
+
+    def set_update_status(self, status: Dict[str, Any]) -> None:
+        with self.lock:
+            self.update_status = dict(status)
 
     def get_health(self) -> Dict[str, Any]:
         with self.lock:
+            cfg = self.config
+            upd = self.update_status
+            app_ver = str(cfg.get("installed_app_version") or updater.DEFAULT_APP_VERSION)
+            core_ver = str(cfg.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION)
             return {
                 "ok": True,
                 "app": "Gestor OPP SIAF",
-                "version": APP_VERSION,
+                "version": app_ver,
+                "app_version": app_ver,
+                "core_exe_version": core_ver,
+                "install_dir": str(self.install_dir),
+                "data_dir": str(cfg.get("data_dir") or self.install_dir),
                 "busy": self.busy,
+                "ocupado": self.busy,
                 "queued": len(self.notas),
+                "capabilities": ["lote", "descargar_reporte", "auto_update"],
+                "update_available": bool(upd.get("update_available", False)),
+                "latest_app_version": str(upd.get("latest_app_version") or app_ver),
+                "update_mode": str(upd.get("mode") or "none"),
             }
+
+    def verify_local_token(self, provided_token: str) -> bool:
+        clean_provided = str(provided_token or "").strip()
+        if not clean_provided:
+            return False
+        with self.lock:
+            expected = self.instance_token
+            inst_dir = self.install_dir
+        if not expected:
+            expected = updater.read_instance_token(inst_dir)
+        if not expected:
+            return False
+        return hmac.compare_digest(clean_provided, expected)
 
     def trigger_show(self) -> None:
         with self.lock:
@@ -272,6 +500,59 @@ class BridgeState:
                 cb()
             except Exception:
                 pass
+
+    def trigger_shutdown(self) -> None:
+        with self.lock:
+            cb = self.on_shutdown_requested
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def run_check_update(self) -> Dict[str, Any]:
+        with self.lock:
+            cb = self.on_check_update
+            cfg_copy = dict(self.config)
+        if cb is not None:
+            return cb()
+        res = updater.check_for_updates(cfg_copy)
+        self.set_update_status(res)
+        return res
+
+    def run_apply_update(self) -> Tuple[int, Dict[str, Any]]:
+        with self.lock:
+            if self.busy:
+                return 409, {
+                    "ok": False,
+                    "error": "Gestor OPP SIAF está ocupado ejecutando una operación. Intenta al finalizar.",
+                }
+            cb = self.on_apply_update
+        if cb is None:
+            return 503, {
+                "ok": False,
+                "error": "El módulo de actualización interna no está disponible en este momento.",
+            }
+        return cb()
+
+    def request_download_reporte(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        tipo = str(payload.get("tipo") or "G").strip().upper()
+        if tipo not in ("G", "I"):
+            return 400, {
+                "ok": False,
+                "error": f"Parámetro 'tipo' inválido: '{tipo}'. Use 'G' (Gasto) o 'I' (Ingreso).",
+            }
+        anio_raw = payload.get("anio")
+        anio = str(anio_raw).strip() if anio_raw is not None and str(anio_raw).strip() else None
+
+        with self.lock:
+            cb = self.on_download_reporte
+        if cb is None:
+            return 503, {
+                "ok": False,
+                "error": "El módulo de descarga SIAF no está listo en el aplicativo local.",
+            }
+        return cb(tipo, anio)
 
     def receive_lote(self, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         raw_lote = payload.get("lote") if isinstance(payload.get("lote"), dict) else payload
@@ -359,7 +640,7 @@ def create_bridge_server(
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Content-Type, Authorization, X-Requested-With",
+                "Content-Type, Authorization, X-Requested-With, X-Local-Token",
             )
             self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Cache-Control", "no-store")
@@ -384,6 +665,10 @@ def create_bridge_server(
             if path == "/api/health":
                 self._send_json(200, state.get_health())
                 return
+            if path == "/api/check-update":
+                res = state.run_check_update()
+                self._send_json(200, res)
+                return
             self._send_json(404, {"ok": False, "error": "Ruta no encontrada."})
 
         def do_POST(self) -> None:
@@ -391,6 +676,56 @@ def create_bridge_server(
             if path == "/api/mostrar":
                 state.trigger_show()
                 self._send_json(200, {"ok": True, "shown": True})
+                return
+
+            if path == "/api/salir":
+                token_hdr = self.headers.get("X-Local-Token") or ""
+                if not state.verify_local_token(token_hdr):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "Autorización local rechazada: cabecera X-Local-Token inválida o ausente.",
+                        },
+                    )
+                    return
+                self._send_json(200, {"ok": True, "closing": True})
+                threading.Thread(
+                    target=lambda: (time.sleep(0.25), state.trigger_shutdown()),
+                    name="GestorOppGracefulExit",
+                    daemon=True,
+                ).start()
+                return
+
+            if path == "/api/update":
+                status_code, response = state.run_apply_update()
+                self._send_json(status_code, response)
+                return
+
+            if path == "/api/siaf/descargar-reporte":
+                try:
+                    content_length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    content_length = 0
+
+                if content_length > 2 * 1024 * 1024:
+                    self._send_json(400, {"ok": False, "error": "Tamaño de solicitud inválido."})
+                    return
+
+                payload: Dict[str, Any] = {}
+                if content_length > 0:
+                    try:
+                        raw_body = self.rfile.read(content_length)
+                        parsed = json.loads(raw_body.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            raise ValueError("JSON raíz debe ser un objeto.")
+                        payload = parsed
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": f"JSON inválido: {exc}"})
+                        return
+
+                status_code, response = state.request_download_reporte(payload)
+                self._send_json(status_code, response)
                 return
 
             if path != "/api/lote":
@@ -453,15 +788,24 @@ class QueueStream:
 # ============================================================================
 
 class GestorOppDesktopApp:
-    def __init__(self, start_hidden: bool = False) -> None:
+    def __init__(self, start_hidden: bool = False, just_updated: bool = False) -> None:
         if tk is None or ttk is None:
             raise RuntimeError(
                 "Tkinter no está disponible en esta instalación de Python."
             )
 
-        siaf_core.asegurar_carpetas()
+        self.install_dir: Path = updater.resolve_runtime_install_dir()
+        self.config: Dict[str, Any] = updater.read_config(self.install_dir)
+        self.instance_token: str = updater.ensure_instance_token(self.install_dir)
+        siaf_core.refresh_work_dirs(Path(str(self.config.get("data_dir") or self.install_dir)))
+
         self.selectores = self._cargar_selectores_seguro()
-        self.state = BridgeState()
+        self.state = BridgeState(
+            install_dir=self.install_dir,
+            config=self.config,
+            instance_token=self.instance_token,
+        )
+        self.siaf_session = SiafSessionManager()
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.bridge_server: Optional[ThreadingHTTPServer] = None
         self.bridge_active = False
@@ -470,10 +814,13 @@ class GestorOppDesktopApp:
         self._tray_notified = False
         self._exiting = False
         self._start_hidden = start_hidden
+        self._just_updated = just_updated
+        self._checking_update = False
+        self._applying_update = False
 
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("1040x715")
+        self.root.geometry("1040x725")
         self.root.minsize(880, 580)
         self.root.configure(bg=SURFACE_BG)
 
@@ -498,12 +845,39 @@ class GestorOppDesktopApp:
 
         self.state.on_lote_received = self._handle_bridge_lote_received
         self.state.on_show_requested = self._handle_bridge_show_requested
+        self.state.on_download_reporte = self._handle_bridge_download_reporte
+        self.state.on_check_update = self._handle_bridge_check_update
+        self.state.on_apply_update = self._handle_bridge_apply_update
+        self.state.on_shutdown_requested = self._handle_bridge_shutdown
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_click)
         self.root.bind("<Unmap>", self._on_window_unmap)
         self.root.after(120, self._poll_log_queue)
 
         if self._start_hidden and self.tray_active:
             self.root.withdraw()
+
+        # Verificación automática en segundo plano (3 s tras arrancar, sin bloquear interfaz ni puente)
+        if bool(self.config.get("auto_check_updates", True)):
+            self.root.after(3000, self._schedule_background_update_check)
+
+        if self._just_updated:
+            ver_actual = str(
+                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            )
+            self._append_log(
+                f"[OK] Instalación de Gestor OPP SIAF actualizada correctamente a v{ver_actual}."
+            )
+            self.root.after(
+                600,
+                lambda: messagebox.showinfo(
+                    "Instalación actualizada",
+                    f"Gestor OPP SIAF fue actualizado correctamente a v{ver_actual}.\n\n"
+                    f"Tus carpetas datos\\, logs\\ y configuración en:\n"
+                    f"{self.config.get('data_dir') or self.install_dir}\n"
+                    "se conservaron intactas.",
+                    parent=self.root,
+                ),
+            )
 
     def _cargar_selectores_seguro(self) -> Dict[str, Any]:
         return siaf_core.cargar_selectores()
@@ -583,10 +957,23 @@ class GestorOppDesktopApp:
         )
         self.bridge_status_lbl.pack(side=tk.RIGHT)
 
+        app_ver = str(self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION)
+        self.version_badge_var = tk.StringVar(value=f"v{app_ver}")
+        self.version_badge_lbl = tk.Label(
+            right_box,
+            textvariable=self.version_badge_var,
+            font=("Segoe UI", 8, "bold"),
+            bg="#152F52",
+            fg="#FFFFFF",
+            padx=9,
+            pady=4,
+        )
+        self.version_badge_lbl.pack(side=tk.RIGHT, padx=(0, 8))
+
         # Franja dorada inferior de cabecera
         tk.Frame(self.root, bg=GOLD_ACCENT, height=3).pack(fill=tk.X, side=tk.TOP)
 
-        # Barra inferior fija con opción "Iniciar con Windows (en íconos ocultos)" y botón de bandeja
+        # Barra inferior fija con "Iniciar con Windows", "Carpeta de datos" y "Buscar actualización"
         footer = tk.Frame(
             self.root,
             bg="#EBF0F6",
@@ -607,13 +994,53 @@ class GestorOppDesktopApp:
             cursor="hand2",
         ).pack(side=tk.LEFT, padx=14, pady=6)
 
+        footer_right = tk.Frame(footer, bg="#EBF0F6")
+        footer_right.pack(side=tk.RIGHT, padx=12, pady=5)
+
+        self.btn_update_app = tk.Button(
+            footer_right,
+            text="Buscar actualización",
+            font=("Segoe UI", 8, "bold"),
+            bg="#FFFFFF",
+            fg=NAVY_PRIMARY,
+            activebackground="#DCE7F4",
+            activeforeground=NAVY_PRIMARY,
+            relief=tk.SOLID,
+            bd=1,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._on_click_update_button,
+        )
+        self.btn_update_app.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_data_folder = tk.Button(
+            footer_right,
+            text="Carpeta de datos",
+            font=("Segoe UI", 8, "bold"),
+            bg="#FFFFFF",
+            fg=NAVY_PRIMARY,
+            activebackground="#DCE7F4",
+            activeforeground=NAVY_PRIMARY,
+            relief=tk.SOLID,
+            bd=1,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._open_data_folder_modal,
+        )
+        self.btn_data_folder.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.footer_hint_var = tk.StringVar(
+            value="Al cerrar (X) o minimizar, permanece activo en Íconos ocultos de Windows."
+        )
         tk.Label(
-            footer,
-            text="Al cerrar (X) o minimizar, permanece activo en Íconos ocultos de Windows.",
+            footer_right,
+            textvariable=self.footer_hint_var,
             font=("Segoe UI", 8),
             bg="#EBF0F6",
             fg=TEXT_MUTED,
-        ).pack(side=tk.RIGHT, padx=14, pady=6)
+        ).pack(side=tk.RIGHT, padx=(0, 8))
 
         # Contenedor principal con pestañas
         main_frame = tk.Frame(self.root, bg=SURFACE_BG)
@@ -911,6 +1338,22 @@ class GestorOppDesktopApp:
             command=self._iniciar_descarga_reportes,
         )
         self.btn_descargar_reportes.pack(side=tk.RIGHT)
+
+        self.btn_descargar_reporte_gasto = tk.Button(
+            filtros_frame,
+            text="Descargar ReporteGasto (SIAF)",
+            font=("Segoe UI", 9, "bold"),
+            bg="#0F2D5C",
+            fg="#E5B83B",
+            activebackground="#173D7A",
+            activeforeground="#FDE68A",
+            relief=tk.FLAT,
+            padx=14,
+            pady=7,
+            cursor="hand2",
+            command=self._iniciar_descarga_reporte_gasto,
+        )
+        self.btn_descargar_reporte_gasto.pack(side=tk.RIGHT, padx=(0, 8))
 
         # Barra de progreso de reportes (0% - 100%)
         rep_prog_card = tk.Frame(
@@ -1232,6 +1675,370 @@ class GestorOppDesktopApp:
         done_event.wait()
         return decision["ok"]
 
+    def confirmar_continuar_ajuste(self, resumen_ajuste: Dict[str, Any]) -> bool:
+        """
+        Muestra un modal Toplevel centrado y con scroll vertical con el desglose completo
+        del ajuste automático de saldo en SIAF (Nota en estado PENDIENTE) y bloquea el hilo
+        trabajador mediante root.after + threading.Event hasta que el operador responda.
+        """
+        done_event = threading.Event()
+        decision = {"ok": False}
+
+        def _show_dialog() -> None:
+            try:
+                self.root.deiconify()
+                self.root.lift()
+            except Exception:
+                pass
+
+            nro_nota = str(resumen_ajuste.get("nro_nota_siaf") or "S/N")
+            req_code = str(resumen_ajuste.get("numero_requerimiento") or "S/N")
+            rubro_cod = str(resumen_ajuste.get("rubro_cod") or "")
+            motivo = str(resumen_ajuste.get("motivo") or "")
+            m_plan = int(round(float(resumen_ajuste.get("monto_planificado") or 0)))
+            m_grab = int(round(float(resumen_ajuste.get("monto_grabado") or 0)))
+            m_dif = int(round(float(resumen_ajuste.get("diferencia_total") or (m_plan - m_grab))))
+            anuls = resumen_ajuste.get("anulaciones_ajustadas") or []
+            creds = resumen_ajuste.get("creditos_ajustados") or []
+
+            dlg = tk.Toplevel(self.root)
+            dlg.title(f"Ajuste de Saldo SIAF — Nota N.° {nro_nota} (PENDIENTE)")
+            dlg.configure(bg=SURFACE_BG)
+            dlg.transient(self.root)
+
+            sw = dlg.winfo_screenwidth()
+            sh = dlg.winfo_screenheight()
+            win_w = min(820, max(640, sw - 80))
+            win_h = min(620, max(480, sh - 100))
+            pos_x = max(0, (sw - win_w) // 2)
+            pos_y = max(0, (sh - win_h) // 2)
+            dlg.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+            dlg.minsize(640, 440)
+
+            try:
+                ico = _resolve_icon_path()
+                if ico is not None:
+                    dlg.iconbitmap(str(ico))
+            except Exception:
+                pass
+
+            # 1) Encabezado institucional (#0F2D5C + acento dorado #E5B83B)
+            header = tk.Frame(dlg, bg="#0F2D5C")
+            header.pack(fill=tk.X)
+
+            gold_line = tk.Frame(dlg, bg="#E5B83B", height=3)
+            gold_line.pack(fill=tk.X)
+
+            hdr_inner = tk.Frame(header, bg="#0F2D5C")
+            hdr_inner.pack(fill=tk.X, padx=18, pady=12)
+
+            title_row = tk.Frame(hdr_inner, bg="#0F2D5C")
+            title_row.pack(fill=tk.X)
+
+            tk.Label(
+                title_row,
+                text=f"Nota SIAF N.° {nro_nota}  —  Estado: PENDIENTE",
+                font=("Segoe UI", 12, "bold"),
+                bg="#0F2D5C",
+                fg="#FFFFFF",
+            ).pack(side=tk.LEFT)
+
+            tk.Label(
+                title_row,
+                text=f"{req_code} · Rubro {rubro_cod}",
+                font=("Segoe UI", 9, "bold"),
+                bg="#1A3D75",
+                fg="#E5B83B",
+                padx=10,
+                pady=3,
+            ).pack(side=tk.RIGHT)
+
+            tk.Label(
+                hdr_inner,
+                text=motivo,
+                font=("Segoe UI", 9),
+                bg="#0F2D5C",
+                fg="#E2E8F0",
+                wraplength=win_w - 48,
+                justify=tk.LEFT,
+            ).pack(anchor=tk.W, pady=(6, 0))
+
+            # Pie fijo con los dos botones de decisión (empacado antes del área scrollable)
+            footer = tk.Frame(dlg, bg=CARD_BG, highlightbackground=BORDER_COLOR, highlightthickness=1)
+            footer.pack(side=tk.BOTTOM, fill=tk.X)
+            footer_inner = tk.Frame(footer, bg=CARD_BG)
+            footer_inner.pack(fill=tk.X, padx=18, pady=12)
+
+            def _cerrar(valor: bool) -> None:
+                decision["ok"] = valor
+                try:
+                    dlg.unbind_all("<MouseWheel>")
+                except Exception:
+                    pass
+                try:
+                    dlg.grab_release()
+                except Exception:
+                    pass
+                try:
+                    dlg.destroy()
+                except Exception:
+                    pass
+                done_event.set()
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: _cerrar(False))
+
+            tk.Button(
+                footer_inner,
+                text="No, dejar en PENDIENTE",
+                font=("Segoe UI", 9, "bold"),
+                bg="#F1F5F9",
+                fg=TEXT_DARK,
+                activebackground="#E2E8F0",
+                activeforeground=TEXT_DARK,
+                relief=tk.FLAT,
+                padx=16,
+                pady=8,
+                cursor="hand2",
+                command=lambda: _cerrar(False),
+            ).pack(side=tk.RIGHT, padx=(10, 0))
+
+            tk.Button(
+                footer_inner,
+                text="Sí, continuar (Verificar, Aprobar y PCA)",
+                font=("Segoe UI", 9, "bold"),
+                bg="#0F2D5C",
+                fg="#FFFFFF",
+                activebackground="#173D7A",
+                activeforeground="#FFFFFF",
+                relief=tk.FLAT,
+                padx=18,
+                pady=8,
+                cursor="hand2",
+                command=lambda: _cerrar(True),
+            ).pack(side=tk.RIGHT)
+
+            # Cuerpo scrollable (Canvas + Scrollbar vertical)
+            scroll_wrap = tk.Frame(dlg, bg=SURFACE_BG)
+            scroll_wrap.pack(fill=tk.BOTH, expand=True)
+
+            canvas = tk.Canvas(scroll_wrap, bg=SURFACE_BG, highlightthickness=0)
+            vbar = ttk.Scrollbar(scroll_wrap, orient=tk.VERTICAL, command=canvas.yview)
+            canvas.configure(yscrollcommand=vbar.set)
+            vbar.pack(side=tk.RIGHT, fill=tk.Y)
+            canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+            content = tk.Frame(canvas, bg=SURFACE_BG)
+            content_win = canvas.create_window((0, 0), window=content, anchor="nw")
+
+            def _on_content_config(_event: Any = None) -> None:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+
+            def _on_canvas_config(event: Any) -> None:
+                canvas.itemconfigure(content_win, width=event.width)
+
+            def _on_mousewheel(event: Any) -> None:
+                try:
+                    if event.delta:
+                        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+                except Exception:
+                    pass
+
+            content.bind("<Configure>", _on_content_config)
+            canvas.bind("<Configure>", _on_canvas_config)
+            dlg.bind_all("<MouseWheel>", _on_mousewheel)
+
+            inner = tk.Frame(content, bg=SURFACE_BG)
+            inner.pack(fill=tk.BOTH, expand=True, padx=18, pady=14)
+
+            # 2) Bloque resumen: Monto planificado, Monto grabado y Diferencia total faltante (S/)
+            summary_row = tk.Frame(inner, bg=SURFACE_BG)
+            summary_row.pack(fill=tk.X, pady=(0, 14))
+            for col_i in range(3):
+                summary_row.columnconfigure(col_i, weight=1, uniform="resumen")
+
+            def _kpi_card(parent: Any, col: int, titulo: str, valor: str, fg_val: str, accent: str) -> None:
+                card = tk.Frame(
+                    parent,
+                    bg=CARD_BG,
+                    highlightbackground=BORDER_COLOR,
+                    highlightthickness=1,
+                )
+                card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 0 if col == 2 else 6))
+                tk.Frame(card, bg=accent, height=3).pack(fill=tk.X)
+                box = tk.Frame(card, bg=CARD_BG)
+                box.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+                tk.Label(
+                    box,
+                    text=titulo,
+                    font=("Segoe UI", 8, "bold"),
+                    bg=CARD_BG,
+                    fg=TEXT_MUTED,
+                ).pack(anchor=tk.W)
+                tk.Label(
+                    box,
+                    text=valor,
+                    font=("Segoe UI", 13, "bold"),
+                    bg=CARD_BG,
+                    fg=fg_val,
+                ).pack(anchor=tk.W, pady=(4, 0))
+
+            _kpi_card(summary_row, 0, "MONTO PLANIFICADO", f"S/ {m_plan:,}", "#0F2D5C", "#0F2D5C")
+            _kpi_card(summary_row, 1, "MONTO GRABADO", f"S/ {m_grab:,}", "#047857", "#059669")
+            _kpi_card(
+                summary_row,
+                2,
+                "DIFERENCIA TOTAL FALTANTE (S/)",
+                f"S/ {m_dif:,}",
+                "#B91C1C",
+                "#E5B83B",
+            )
+
+            # Helper para construir tablas ordenadas por sección
+            def _render_tabla(
+                parent: Any,
+                titulo_sec: str,
+                columnas: List[Tuple[str, str]],
+                filas: List[List[str]],
+                empty_msg: str,
+            ) -> None:
+                sec = tk.Frame(
+                    parent,
+                    bg=CARD_BG,
+                    highlightbackground=BORDER_COLOR,
+                    highlightthickness=1,
+                )
+                sec.pack(fill=tk.X, pady=(0, 12))
+
+                sec_hdr = tk.Frame(sec, bg="#E8EFF7")
+                sec_hdr.pack(fill=tk.X)
+                tk.Label(
+                    sec_hdr,
+                    text=titulo_sec,
+                    font=("Segoe UI", 9, "bold"),
+                    bg="#E8EFF7",
+                    fg="#0F2D5C",
+                    padx=12,
+                    pady=7,
+                ).pack(anchor=tk.W)
+
+                tbl = tk.Frame(sec, bg=CARD_BG)
+                tbl.pack(fill=tk.X, padx=10, pady=8)
+
+                for c_idx, (col_lbl, col_anchor) in enumerate(columnas):
+                    tbl.columnconfigure(c_idx, weight=(2 if c_idx == 1 else 1))
+                    tk.Label(
+                        tbl,
+                        text=col_lbl,
+                        font=("Segoe UI", 8, "bold"),
+                        bg="#F1F5F9",
+                        fg="#0F2D5C",
+                        anchor=col_anchor,
+                        padx=6,
+                        pady=5,
+                    ).grid(row=0, column=c_idx, sticky="ew", padx=1, pady=(0, 2))
+
+                if not filas:
+                    tk.Label(
+                        tbl,
+                        text=empty_msg,
+                        font=("Segoe UI", 8),
+                        bg=CARD_BG,
+                        fg=TEXT_MUTED,
+                        pady=8,
+                    ).grid(row=1, column=0, columnspan=len(columnas), sticky="ew")
+                    return
+
+                for r_idx, fila_vals in enumerate(filas, start=1):
+                    row_bg = "#FFFFFF" if r_idx % 2 == 1 else "#F8FAFC"
+                    for c_idx, val_txt in enumerate(fila_vals):
+                        col_anchor = columnas[c_idx][1]
+                        fg_c = TEXT_DARK
+                        if c_idx == len(columnas) - 1:
+                            fg_c = "#B91C1C"
+                        tk.Label(
+                            tbl,
+                            text=val_txt,
+                            font=("Segoe UI", 8, "bold" if c_idx in (0, len(columnas) - 1) else "normal"),
+                            bg=row_bg,
+                            fg=fg_c,
+                            anchor=col_anchor,
+                            padx=6,
+                            pady=5,
+                        ).grid(row=r_idx, column=c_idx, sticky="ew", padx=1, pady=1)
+
+            # 3) Sección "Diferencia hallada en Anulación"
+            filas_anul: List[List[str]] = []
+            for item in anuls:
+                clasif_txt = str(item.get("clasificador_cod") or "")
+                if item.get("disparo_alerta_siaf"):
+                    clasif_txt = f"{clasif_txt} (Alerta SIAF)"
+                filas_anul.append(
+                    [
+                        str(item.get("sec_func") or ""),
+                        clasif_txt,
+                        f"S/ {int(round(float(item.get('planificado') or 0))):,}",
+                        f"S/ {float(item.get('disponible_siaf') or 0):,.2f}",
+                        f"S/ {int(round(float(item.get('aplicado') or 0))):,}",
+                        f"S/ {int(round(float(item.get('diferencia') or 0))):,}",
+                    ]
+                )
+
+            _render_tabla(
+                inner,
+                "Diferencia hallada en Anulación",
+                [
+                    ("Meta", "w"),
+                    ("Clasificador", "w"),
+                    ("Planificado", "e"),
+                    ("Disponible SIAF", "e"),
+                    ("Aplicado", "e"),
+                    ("Diferencia", "e"),
+                ],
+                filas_anul,
+                "No se registraron ajustes en partidas de anulación.",
+            )
+
+            # 4) Sección "Ajuste aplicado en Crédito"
+            filas_cred: List[List[str]] = []
+            for item in creds:
+                filas_cred.append(
+                    [
+                        str(item.get("sec_func") or ""),
+                        str(item.get("clasificador_cod") or ""),
+                        f"S/ {int(round(float(item.get('planificado') or 0))):,}",
+                        f"S/ {int(round(float(item.get('aplicado') or 0))):,}",
+                        f"S/ {int(round(float(item.get('reduccion') or 0))):,}",
+                    ]
+                )
+
+            _render_tabla(
+                inner,
+                "Ajuste aplicado en Crédito",
+                [
+                    ("Meta", "w"),
+                    ("Clasificador", "w"),
+                    ("Planificado", "e"),
+                    ("Grabado", "e"),
+                    ("Reducción", "e"),
+                ],
+                filas_cred,
+                "No se requirieron reducciones en partidas de crédito.",
+            )
+
+            dlg.update_idletasks()
+            dlg.lift()
+            try:
+                dlg.attributes("-topmost", True)
+                dlg.after(300, lambda: dlg.attributes("-topmost", False))
+            except Exception:
+                pass
+            dlg.focus_force()
+            dlg.grab_set()
+
+        self.root.after(0, _show_dialog)
+        done_event.wait()
+        return decision["ok"]
+
     def _set_controls_busy(self, busy: bool) -> None:
         with self.state.lock:
             self.state.busy = busy
@@ -1242,6 +2049,7 @@ class GestorOppDesktopApp:
             self.btn_cargar_json.configure(state=st)
             self.btn_limpiar_cola.configure(state=st)
             self.btn_descargar_reportes.configure(state=st)
+            self.btn_descargar_reporte_gasto.configure(state=st)
 
         self.root.after(0, _apply)
 
@@ -1416,14 +2224,39 @@ class GestorOppDesktopApp:
                         # Etapa 2 (20% -> 50% de la nota)
                         stage_pct(0.25, "Etapa 2: Registrando Nota Tipo 003 y Verificación...")
                         self._update_nota_row_ui(idx, "", "Etapa 2...")
+
+                        def _guardar_resumen_ajuste_gui(resumen: Dict[str, Any]) -> None:
+                            nro_tmp = str(resumen.get("nro_nota_siaf") or "")
+                            registro["nro_nota_siaf"] = nro_tmp
+                            registro["resumen_ajuste"] = resumen
+                            self._update_nota_row_ui(idx, nro_tmp, "Esperando confirmación...")
+                            stage_pct(
+                                0.45,
+                                f"Pausa previa a Verificación (Nota N.° {nro_tmp} en PENDIENTE)...",
+                            )
+                            siaf_core._guardar_json_log(
+                                log_path,
+                                {"dry_run": dry_run, "resultados": resultados + [registro]},
+                            )
+
                         nro_nota, info_e2 = siaf_core.ejecutar_etapa2_nota_modificacion(
-                            page, nota, self.selectores, dry_run=dry_run
+                            page,
+                            nota,
+                            self.selectores,
+                            dry_run=dry_run,
+                            confirmar_continuar_ajuste=self.confirmar_continuar_ajuste,
+                            on_resumen_ajuste=_guardar_resumen_ajuste_gui,
                         )
                         registro["nro_nota_siaf"] = nro_nota
                         registro["etapa2"] = info_e2
-                        self._update_nota_row_ui(idx, nro_nota, "Verificada" if nro_nota else "Simulada")
+                        registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
+                        if info_e2.get("resumen_ajuste") is not None:
+                            registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
+                        if "continuar_aprobacion" in info_e2:
+                            registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
 
                         if dry_run:
+                            self._update_nota_row_ui(idx, nro_nota, "Simulada")
                             stage_pct(0.55, "Etapa 3: Validando Aprobación (simulación)...")
                             registro["etapa3"] = siaf_core.ejecutar_etapa3_aprobacion(
                                 page, nota, nro_nota, self.selectores, dry_run=True
@@ -1434,7 +2267,16 @@ class GestorOppDesktopApp:
                             )
                             registro["estado_siaf"] = "DRY_RUN_OK"
                             self._update_nota_row_ui(idx, "SIMULACIÓN", "SIMULACIÓN OK")
+                        elif info_e2.get("continuar_aprobacion") is False:
+                            registro["continuar_aprobacion"] = False
+                            registro["estado_siaf"] = "REGISTRADO_SIAF"
+                            stage_pct(0.92, "Sincronizando Nota en PENDIENTE con Gestor OPP...")
+                            registro["api_sync"] = siaf_core.reportar_a_gestor_opp(
+                                api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
+                            )
+                            self._update_nota_row_ui(idx, nro_nota, "REGISTRADO_SIAF (PENDIENTE)")
                         else:
+                            self._update_nota_row_ui(idx, nro_nota, "Verificada" if nro_nota else "Simulada")
                             estado_final = "APROBADO_SIAF"
                             try:
                                 # Etapa 3 (50% -> 70%)
@@ -1545,6 +2387,162 @@ class GestorOppDesktopApp:
     # ------------------------------------------------------------------
     # ACCIONES PESTAÑA 2: DESCARGA DE REPORTES SIAF
     # ------------------------------------------------------------------
+
+    def _ejecutar_descarga_reporte_siaf_core(
+        self,
+        tipo: str,
+        anio: Optional[str],
+        desde_web: bool = False,
+        incluir_base64: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Ejecuta descargar_reporte_siaf reutilizando la sesión activa de Chrome/Edge en
+        SIAF Web (vía self.siaf_session), actualizando progreso y logs en la interfaz.
+        """
+        tipo_norm = str(tipo or "G").strip().upper()
+        anio_eff = str(anio or self.rep_anio_var.get() or datetime.datetime.now().year).strip()
+        etiqueta = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+        origen = "Gestor OPP Web" if desde_web else "botón manual"
+
+        with self.state.lock:
+            if self.state.busy:
+                raise RuntimeError(
+                    "Gestor OPP SIAF está procesando otra operación en curso. Espera a que finalice."
+                )
+            self.state.busy = True
+
+        self._set_controls_busy(True)
+        try:
+            self.root.after(0, lambda: self.notebook.select(self.tab_reportes))
+            if desde_web:
+                self.root.after(0, self._mostrar_ventana)
+
+            self._set_reportes_progress(
+                10,
+                f"Preparando descarga de {etiqueta} {anio_eff} desde SIAF Web ({origen})...",
+            )
+            self._append_rep_log(
+                f"[INFO] Iniciando descarga automática de {etiqueta} (tipo={tipo_norm}, ejercicio={anio_eff}) vía {origen}..."
+            )
+
+            def _login_cb(msg: str) -> bool:
+                self.root.after(0, self._mostrar_ventana)
+                return self._esperar_login_grafico(msg)
+
+            def _task(page: Any) -> Dict[str, Any]:
+                self._set_reportes_progress(
+                    35,
+                    f"Navegando a Exportar Información Presupuestaria ({etiqueta} {anio_eff})...",
+                )
+                return siaf_core.descargar_reporte_siaf(
+                    page,
+                    tipo=tipo_norm,
+                    anio=anio_eff,
+                    selectores=self.selectores,
+                )
+
+            res = self.siaf_session.run_with_page(_task, _login_cb, timeout=300.0)
+            ruta = Path(str(res["ruta_archivo"]))
+
+            self._set_reportes_progress(
+                100,
+                f"{res['nombre_archivo']} descargado ({int(res['tamano_bytes']):,} bytes).",
+            )
+            self._append_rep_log(
+                f"[OK] {res['nombre_archivo']} guardado ({int(res['tamano_bytes']):,} bytes)\n"
+                f"     Ruta: {ruta}"
+            )
+            self._append_log(
+                f"[OK] Reporte SIAF descargado: {res['nombre_archivo']} -> {ruta}"
+            )
+
+            payload_out: Dict[str, Any] = dict(res)
+            ext = ruta.suffix.lower()
+            payload_out["mime_type"] = (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                if ext == ".xlsx"
+                else "application/vnd.ms-excel"
+            )
+            if incluir_base64:
+                raw_bytes = ruta.read_bytes()
+                payload_out["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            return payload_out
+        except Exception as exc:
+            self._set_reportes_progress(0, f"Error al descargar {etiqueta}: {exc}")
+            self._append_rep_log(f"[ERROR] Descarga {etiqueta}: {exc}")
+            raise
+        finally:
+            self._set_controls_busy(False)
+
+    def _handle_bridge_download_reporte(
+        self,
+        tipo: str,
+        anio: Optional[str],
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Handler HTTP local para POST /api/siaf/descargar-reporte."""
+        with self.state.lock:
+            if self.state.busy:
+                return 409, {
+                    "ok": False,
+                    "error": "Gestor OPP SIAF está ocupado ejecutando otra operación. Intenta al finalizar.",
+                }
+        try:
+            res = self._ejecutar_descarga_reporte_siaf_core(
+                tipo=tipo,
+                anio=anio,
+                desde_web=True,
+                incluir_base64=True,
+            )
+            return 200, res
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)}
+
+    def _iniciar_descarga_reporte_gasto(self) -> None:
+        """Dispara manualmente la descarga calibrada de ReporteGasto.xls desde SIAF Web."""
+        with self.state.lock:
+            if self.state.busy:
+                return
+
+        if siaf_core.sync_playwright is None:
+            messagebox.showerror(
+                "Playwright no disponible",
+                "No se encontró Playwright en el entorno virtual. Ejecuta iniciar_gestor_opp.bat para completar la instalación.",
+                parent=self.root,
+            )
+            return
+
+        anio = self.rep_anio_var.get().strip() or str(datetime.datetime.now().year)
+
+        def _worker() -> None:
+            try:
+                res = self._ejecutar_descarga_reporte_siaf_core(
+                    tipo="G",
+                    anio=anio,
+                    desde_web=False,
+                    incluir_base64=False,
+                )
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "ReporteGasto descargado",
+                        f"ReporteGasto descargado correctamente desde SIAF Web.\n\n"
+                        f"Archivo: {res.get('nombre_archivo')}\n"
+                        f"Tamaño: {int(res.get('tamano_bytes') or 0):,} bytes\n"
+                        f"Ruta:\n{res.get('ruta_archivo')}",
+                        parent=self.root,
+                    ),
+                )
+            except Exception as exc:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Error al descargar ReporteGasto",
+                        f"No se pudo descargar ReporteGasto desde SIAF Web:\n\n{exc}",
+                        parent=self.root,
+                    ),
+                )
+
+        threading.Thread(target=_worker, name="GestorOppDescargarReporteGasto", daemon=True).start()
 
     def _iniciar_descarga_reportes(self) -> None:
         with self.state.lock:
@@ -1812,18 +2810,478 @@ class GestorOppDesktopApp:
         self.autostart_var.set(next_val)
         self._on_toggle_autostart_ui()
 
-    def _salir_definitivo(self) -> None:
+    # ------------------------------------------------------------------
+    # ACTUALIZACIÓN INTERNA Y CONFIGURACIÓN DE CARPETA DE DATOS
+    # ------------------------------------------------------------------
+
+    def _refresh_update_button_ui(self, status: Dict[str, Any]) -> None:
+        def _apply() -> None:
+            app_ver = str(
+                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            )
+            self.version_badge_var.set(f"v{app_ver}")
+            if status.get("update_available"):
+                latest = str(status.get("latest_app_version") or app_ver)
+                self.btn_update_app.configure(
+                    text=f"Actualizar ahora (v{latest})",
+                    bg=GOLD_ACCENT,
+                    fg=NAVY_PRIMARY,
+                    activebackground="#FDE68A",
+                    activeforeground=NAVY_PRIMARY,
+                )
+            else:
+                self.btn_update_app.configure(
+                    text="Buscar actualización",
+                    bg="#FFFFFF",
+                    fg=NAVY_PRIMARY,
+                    activebackground="#DCE7F4",
+                    activeforeground=NAVY_PRIMARY,
+                )
+
+        self.root.after(0, _apply)
+
+    def _schedule_background_update_check(self) -> None:
+        if self._exiting or self._checking_update:
+            return
+
+        def _worker() -> None:
+            res = self._handle_bridge_check_update()
+            if res.get("ok") and res.get("update_available"):
+                latest = res.get("latest_app_version") or res.get("latest_core_version")
+                self._append_log(
+                    f"[INFO] Nueva versión disponible de Gestor OPP SIAF: v{latest} "
+                    f"(modo: {res.get('mode')}). Haz clic en 'Actualizar ahora' para aplicarla."
+                )
+
+        threading.Thread(target=_worker, name="GestorOppAutoCheckUpdate", daemon=True).start()
+
+    def _handle_bridge_check_update(self) -> Dict[str, Any]:
         with self.state.lock:
-            is_busy = self.state.busy
+            cfg_copy = dict(self.config)
+        self._checking_update = True
+        try:
+            res = updater.check_for_updates(cfg_copy)
+            self.state.set_update_status(res)
+            self._refresh_update_button_ui(res)
+            return res
+        finally:
+            self._checking_update = False
+
+    def _relaunch_current_process(self) -> None:
+        """Relanza el aplicativo desde <install_dir>\\Gestor_OPP_SIAF.exe (o script Python en desarrollo)."""
+        relaunch_args: List[str] = ["--actualizado"]
+        if getattr(sys, "frozen", False):
+            target_exe = self.install_dir / updater.EXE_FILENAME
+            if not target_exe.exists():
+                target_exe = Path(sys.executable).resolve()
+            cmd = [str(target_exe)] + relaunch_args
+            cwd = str(target_exe.parent)
+        else:
+            py_exe = Path(sys.executable).resolve()
+            script = Path(__file__).resolve()
+            cmd = [str(py_exe), str(script)] + relaunch_args
+            cwd = str(script.parent)
+
+        kwargs: Dict[str, Any] = {"cwd": cwd, "close_fds": True}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except Exception as exc:
+            print(f"[AVISO] No se pudo relanzar automáticamente el aplicativo: {exc}")
+
+    def _schedule_exit_and_optional_relaunch(self, relaunch: bool, delay_sec: float = 0.8) -> None:
+        def _do() -> None:
+            time.sleep(delay_sec)
+            if relaunch:
+                self._relaunch_current_process()
+            self.root.after(0, self._salir_silencioso)
+
+        threading.Thread(target=_do, name="GestorOppRestartWorker", daemon=True).start()
+
+    def _apply_update_core(self, from_web: bool = False) -> Tuple[int, Dict[str, Any]]:
+        with self.state.lock:
+            if self.state.busy or self._applying_update:
+                return 409, {
+                    "ok": False,
+                    "error": "Gestor OPP SIAF está ocupado ejecutando otra operación. Intenta al finalizar.",
+                }
+            self._applying_update = True
+            cfg_copy = dict(self.config)
+
+        try:
+            check_res = updater.check_for_updates(cfg_copy)
+            self.state.set_update_status(check_res)
+            self._refresh_update_button_ui(check_res)
+
+            if not check_res.get("ok"):
+                return 502, {
+                    "ok": False,
+                    "mode": "none",
+                    "updated": False,
+                    "restarting": False,
+                    "error": str(
+                        check_res.get("error") or "No se pudo consultar el servidor de actualizaciones."
+                    ),
+                }
+
+            mode = str(check_res.get("mode") or "none")
+            current_ver = str(check_res.get("current_app_version") or updater.DEFAULT_APP_VERSION)
+            latest_ver = str(check_res.get("latest_app_version") or current_ver)
+            manifest = check_res.get("manifest")
+
+            if mode == "none" or not check_res.get("update_available") or not isinstance(manifest, dict):
+                return 200, {
+                    "ok": True,
+                    "mode": "none",
+                    "updated": False,
+                    "current_version": current_ver,
+                    "latest_version": latest_ver,
+                    "restarting": False,
+                    "message": f"Ya cuentas con la última versión instalada (v{current_ver}).",
+                }
+
+            def _progress(downloaded: int, total: int, label: str) -> None:
+                if total > 0:
+                    pct = min(99.0, (downloaded / total) * 100.0)
+                    self._set_notas_progress(pct, f"{label} ({pct:.0f}%)")
+                else:
+                    self._set_notas_progress(50.0, label)
+
+            self._append_log(
+                f"[INFO] Iniciando actualización interna ({mode}) v{current_ver} -> v{latest_ver}..."
+            )
+            self._set_notas_progress(10.0, f"Descargando actualización v{latest_ver}...")
+
+            if mode == "hot":
+                updater.apply_hot_update(self.install_dir, manifest, progress_cb=_progress)
+                self.config = updater.read_config(self.install_dir)
+                self.state.set_config(self.config)
+                self._set_notas_progress(100.0, f"Actualización v{latest_ver} lista. Reiniciando...")
+                self._append_log(
+                    f"[OK] Actualización v{latest_ver} aplicada correctamente. Reiniciando aplicativo..."
+                )
+                self._schedule_exit_and_optional_relaunch(relaunch=True, delay_sec=0.8)
+                return 200, {
+                    "ok": True,
+                    "mode": "hot",
+                    "updated": True,
+                    "current_version": current_ver,
+                    "latest_version": latest_ver,
+                    "restarting": True,
+                    "message": f"Actualizado a v{latest_ver}. Reiniciando Gestor OPP SIAF...",
+                }
+
+            # mode == "exe"
+            updater.apply_exe_update(
+                install_dir=self.install_dir,
+                manifest=manifest,
+                current_pid=os.getpid(),
+                relaunch_args=["--actualizado"],
+                progress_cb=_progress,
+            )
+            self._set_notas_progress(
+                100.0, f"Nuevo ejecutable v{latest_ver} verificado. Reiniciando..."
+            )
+            self._append_log(
+                f"[OK] Nuevo ejecutable v{latest_ver} verificado por SHA-256. Reemplazando y reiniciando..."
+            )
+            self._schedule_exit_and_optional_relaunch(relaunch=False, delay_sec=0.8)
+            return 200, {
+                "ok": True,
+                "mode": "exe",
+                "updated": True,
+                "current_version": current_ver,
+                "latest_version": latest_ver,
+                "restarting": True,
+                "message": f"Nuevo ejecutable v{latest_ver} descargado y verificado. Reiniciando...",
+            }
+        except Exception as exc:
+            self._set_notas_progress(0.0, f"Error de actualización: {exc}")
+            self._append_log(f"[ERROR] No se pudo completar la actualización: {exc}")
+            return 500, {
+                "ok": False,
+                "mode": "none",
+                "updated": False,
+                "restarting": False,
+                "error": str(exc),
+            }
+        finally:
+            self._applying_update = False
+
+    def _handle_bridge_apply_update(self) -> Tuple[int, Dict[str, Any]]:
+        return self._apply_update_core(from_web=True)
+
+    def _handle_bridge_shutdown(self) -> None:
+        self.root.after(0, self._salir_silencioso)
+
+    def _on_click_update_button(self) -> None:
+        with self.state.lock:
+            is_busy = self.state.busy or self._applying_update
+            cached_avail = bool(self.state.update_status.get("update_available", False))
+            cached_latest = str(self.state.update_status.get("latest_app_version") or "")
+            cached_notes = str(self.state.update_status.get("notes") or "")
+
         if is_busy:
-            self._mostrar_ventana()
-            if not messagebox.askyesno(
+            messagebox.showwarning(
                 "Operación en curso",
-                "Hay una operación SIAF en ejecución. ¿Seguro que deseas salir de Gestor OPP SIAF?",
+                "Espera a que finalice la operación actual antes de actualizar.",
+                parent=self.root,
+            )
+            return
+
+        if cached_avail:
+            notes_block = f"\n\nNovedades:\n{cached_notes}" if cached_notes else ""
+            if not messagebox.askyesno(
+                "Actualizar Gestor OPP SIAF",
+                f"Se instalará la versión v{cached_latest} manteniendo intactos tus datos, "
+                f"reportes y configuración.{notes_block}\n\n¿Deseas actualizar ahora?",
                 parent=self.root,
             ):
                 return
 
+            def _apply_worker() -> None:
+                status_code, res = self._apply_update_core(from_web=False)
+                if not res.get("ok"):
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showerror(
+                            "Error al actualizar",
+                            f"No se pudo aplicar la actualización (HTTP {status_code}):\n\n"
+                            f"{res.get('error', 'Error desconocido')}",
+                            parent=self.root,
+                        ),
+                    )
+
+            threading.Thread(target=_apply_worker, name="GestorOppApplyUpdate", daemon=True).start()
+            return
+
+        # Si aún no hay actualización detectada, consultar primero al servidor
+        self.btn_update_app.configure(state=tk.DISABLED, text="Verificando...")
+
+        def _check_worker() -> None:
+            res = self._handle_bridge_check_update()
+            self.root.after(0, lambda: self.btn_update_app.configure(state=tk.NORMAL))
+            if not res.get("ok"):
+                self.root.after(
+                    0,
+                    lambda: messagebox.showwarning(
+                        "Sin conexión al servidor de actualizaciones",
+                        str(res.get("error") or "No se pudo verificar actualizaciones."),
+                        parent=self.root,
+                    ),
+                )
+                return
+
+            if res.get("update_available"):
+                latest = str(res.get("latest_app_version") or res.get("latest_core_version") or "")
+                notes = str(res.get("notes") or "")
+                notes_block = f"\n\nNovedades:\n{notes}" if notes else ""
+
+                def _prompt_now() -> None:
+                    if messagebox.askyesno(
+                        "Nueva versión disponible",
+                        f"Hay una nueva versión disponible: v{latest} "
+                        f"(actual: v{res.get('current_app_version')}).{notes_block}\n\n"
+                        "¿Deseas descargar y aplicar la actualización ahora?",
+                        parent=self.root,
+                    ):
+                        threading.Thread(
+                            target=self._apply_update_core,
+                            kwargs={"from_web": False},
+                            name="GestorOppApplyUpdate",
+                            daemon=True,
+                        ).start()
+
+                self.root.after(0, _prompt_now)
+            else:
+                ver_now = str(res.get("current_app_version") or updater.DEFAULT_APP_VERSION)
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Actualizaciones",
+                        f"Gestor OPP SIAF está actualizado (v{ver_now}).",
+                        parent=self.root,
+                    ),
+                )
+
+        threading.Thread(target=_check_worker, name="GestorOppCheckUpdate", daemon=True).start()
+
+    def _open_data_folder_modal(self) -> None:
+        """Mini-modal para ver install_dir, cambiar data_dir y editar update_manifest_url."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Carpeta de datos y configuración")
+        dlg.configure(bg=SURFACE_BG)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+
+        win_w, win_h = 600, 370
+        sw = dlg.winfo_screenwidth()
+        sh = dlg.winfo_screenheight()
+        dlg.geometry(f"{win_w}x{win_h}+{(sw - win_w) // 2}+{(sh - win_h) // 2}")
+
+        hdr = tk.Frame(dlg, bg=NAVY_PRIMARY, height=48)
+        hdr.pack(fill=tk.X)
+        hdr.pack_propagate(False)
+        tk.Label(
+            hdr,
+            text="Carpeta de datos y origen de actualizaciones",
+            font=("Segoe UI", 10, "bold"),
+            bg=NAVY_PRIMARY,
+            fg="#FFFFFF",
+        ).pack(side=tk.LEFT, padx=16, pady=12)
+        tk.Frame(dlg, bg=GOLD_ACCENT, height=3).pack(fill=tk.X)
+
+        body = tk.Frame(dlg, bg=SURFACE_BG)
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=14)
+
+        card = tk.Frame(body, bg=CARD_BG, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        card.pack(fill=tk.BOTH, expand=True)
+        cin = tk.Frame(card, bg=CARD_BG)
+        cin.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
+
+        # 1) install_dir (solo lectura)
+        tk.Label(
+            cin,
+            text="Carpeta del programa (install_dir):",
+            font=("Segoe UI", 8, "bold"),
+            bg=CARD_BG,
+            fg=TEXT_MUTED,
+        ).pack(anchor=tk.W)
+        inst_entry = tk.Entry(cin, font=("Segoe UI", 9), relief=tk.SOLID, bd=1)
+        inst_entry.insert(0, str(self.install_dir))
+        inst_entry.configure(state="readonly")
+        inst_entry.pack(fill=tk.X, pady=(2, 10), ipady=3)
+
+        # 2) data_dir (editable + selector)
+        tk.Label(
+            cin,
+            text="Carpeta de datos (almacena datos\\ y logs\\):",
+            font=("Segoe UI", 8, "bold"),
+            bg=CARD_BG,
+            fg=NAVY_PRIMARY,
+        ).pack(anchor=tk.W)
+        dd_row = tk.Frame(cin, bg=CARD_BG)
+        dd_row.pack(fill=tk.X, pady=(2, 10))
+        data_dir_var = tk.StringVar(value=str(self.config.get("data_dir") or self.install_dir))
+        tk.Entry(dd_row, textvariable=data_dir_var, font=("Segoe UI", 9), relief=tk.SOLID, bd=1).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, ipady=3
+        )
+
+        def _pick_data_dir() -> None:
+            chosen = filedialog.askdirectory(
+                title="Seleccionar carpeta de datos (datos\\ y logs\\)",
+                initialdir=data_dir_var.get() or str(self.install_dir),
+                parent=dlg,
+            )
+            if chosen:
+                data_dir_var.set(str(Path(chosen)))
+
+        tk.Button(
+            dd_row,
+            text="Cambiar...",
+            font=("Segoe UI", 8, "bold"),
+            bg="#E8EFF7",
+            fg=NAVY_PRIMARY,
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=_pick_data_dir,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        # 3) update_manifest_url (editable para futura migración a servidor propio)
+        tk.Label(
+            cin,
+            text="URL del manifiesto de actualizaciones (version.json):",
+            font=("Segoe UI", 8, "bold"),
+            bg=CARD_BG,
+            fg=NAVY_PRIMARY,
+        ).pack(anchor=tk.W)
+        url_var = tk.StringVar(
+            value=str(self.config.get("update_manifest_url") or updater.DEFAULT_MANIFEST_URL)
+        )
+        tk.Entry(cin, textvariable=url_var, font=("Segoe UI", 8), relief=tk.SOLID, bd=1).pack(
+            fill=tk.X, pady=(2, 10), ipady=3
+        )
+
+        auto_upd_var = tk.BooleanVar(value=bool(self.config.get("auto_check_updates", True)))
+        tk.Checkbutton(
+            cin,
+            text="Buscar actualizaciones automáticamente al iniciar",
+            variable=auto_upd_var,
+            bg=CARD_BG,
+            fg=TEXT_DARK,
+            activebackground=CARD_BG,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(anchor=tk.W)
+
+        def _save_cfg() -> None:
+            new_dd = data_dir_var.get().strip().strip('"')
+            new_url = url_var.get().strip()
+            if not new_dd:
+                messagebox.showwarning("Ruta requerida", "Indica una carpeta de datos válida.", parent=dlg)
+                return
+            dd_path = Path(new_dd)
+            if not updater.is_dir_writable(dd_path):
+                messagebox.showerror(
+                    "Sin permisos de escritura",
+                    f"No se puede escribir en la carpeta de datos seleccionada:\n{dd_path}",
+                    parent=dlg,
+                )
+                return
+            if not new_url:
+                new_url = updater.DEFAULT_MANIFEST_URL
+
+            updated_cfg = dict(self.config)
+            updated_cfg["data_dir"] = str(dd_path.resolve())
+            updated_cfg["update_manifest_url"] = new_url
+            updated_cfg["auto_check_updates"] = bool(auto_upd_var.get())
+            updater.save_config(self.install_dir, updated_cfg)
+            self.config = updated_cfg
+            self.state.set_config(updated_cfg)
+            siaf_core.refresh_work_dirs(dd_path.resolve())
+            self._append_log(f"[OK] Carpeta de datos actualizada: {dd_path.resolve()}")
+            dlg.destroy()
+
+        btn_bar = tk.Frame(body, bg=SURFACE_BG)
+        btn_bar.pack(fill=tk.X, pady=(10, 0))
+        tk.Button(
+            btn_bar,
+            text="Cancelar",
+            font=("Segoe UI", 9),
+            bg="#E2E8F0",
+            fg=TEXT_DARK,
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            command=dlg.destroy,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(
+            btn_bar,
+            text="Guardar cambios",
+            font=("Segoe UI", 9, "bold"),
+            bg=NAVY_PRIMARY,
+            fg="#FFFFFF",
+            activebackground=NAVY_HOVER,
+            activeforeground="#FFFFFF",
+            relief=tk.FLAT,
+            padx=16,
+            pady=6,
+            cursor="hand2",
+            command=_save_cfg,
+        ).pack(side=tk.RIGHT)
+
+        dlg.grab_set()
+        dlg.focus_force()
+
+    def _salir_silencioso(self) -> None:
+        """Apagado limpio inmediato (usado por POST /api/salir y reinicios post-actualización)."""
         self._exiting = True
         if self.tray_icon is not None:
             try:
@@ -1838,6 +3296,11 @@ class GestorOppDesktopApp:
             except Exception:
                 pass
 
+        try:
+            self.siaf_session.close()
+        except Exception:
+            pass
+
         sys.stdout = self._orig_stdout
         sys.stderr = self._orig_stderr
         try:
@@ -1845,6 +3308,20 @@ class GestorOppDesktopApp:
             self.root.destroy()
         except Exception:
             pass
+
+    def _salir_definitivo(self) -> None:
+        with self.state.lock:
+            is_busy = self.state.busy
+        if is_busy:
+            self._mostrar_ventana()
+            if not messagebox.askyesno(
+                "Operación en curso",
+                "Hay una operación SIAF en ejecución. ¿Seguro que deseas salir de Gestor OPP SIAF?",
+                parent=self.root,
+            ):
+                return
+
+        self._salir_silencioso()
 
     def run(self) -> None:
         self.root.mainloop()
@@ -1859,13 +3336,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Inicia oculto en los Íconos ocultos de Windows con el puente local activo.",
     )
+    parser.add_argument(
+        "--actualizado",
+        action="store_true",
+        help="Indica que la instancia se relanzó tras completar una actualización.",
+    )
     args, _ = parser.parse_known_args(argv)
 
     # Control de instancia única: si ya está ejecutándose, mostrar la ventana existente y salir
     if _notificar_instancia_existente(oculto=bool(args.oculto)):
         return 0
 
-    app = GestorOppDesktopApp(start_hidden=bool(args.oculto))
+    app = GestorOppDesktopApp(
+        start_hidden=bool(args.oculto),
+        just_updated=bool(args.actualizado),
+    )
     app.run()
     return 0
 

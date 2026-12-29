@@ -26,13 +26,14 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 
 try:
@@ -52,10 +53,44 @@ except ImportError:
 def _resolve_work_base_dir() -> Path:
     """
     Devuelve la carpeta base donde se crearán datos/ y logs/.
-    Bajo PyInstaller (--onefile), intenta usar la carpeta del .exe y, si no tiene
-    permisos de escritura (p. ej. Program Files), hace fallback automático a
-    %LOCALAPPDATA%\\Gestor_OPP\\.
+    Prioridad:
+      1) Variable de entorno GESTOR_OPP_DATA_DIR (establecida por el lanzador desde config.json).
+      2) Campo data_dir de <install_dir>/config.json si existe.
+      3) En modo compilado (PyInstaller): carpeta del .exe o %LOCALAPPDATA%\\Gestor_OPP_SIAF.
+      4) En modo script local: carpeta del script (o carpeta padre si corre dentro de app/).
     """
+    env_data = str(os.environ.get("GESTOR_OPP_DATA_DIR") or "").strip()
+    if env_data:
+        p = Path(env_data)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except OSError:
+            pass
+
+    cfg_candidates: List[Path] = []
+    env_inst = str(os.environ.get("GESTOR_OPP_INSTALL_DIR") or "").strip()
+    if env_inst:
+        cfg_candidates.append(Path(env_inst) / "config.json")
+    if getattr(sys, "frozen", False):
+        cfg_candidates.append(Path(sys.executable).resolve().parent / "config.json")
+    here = Path(__file__).resolve().parent
+    if here.name.lower() == "app":
+        cfg_candidates.append(here.parent / "config.json")
+    cfg_candidates.append(here / "config.json")
+
+    for cfg_path in cfg_candidates:
+        if cfg_path.exists():
+            try:
+                cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+                raw_dd = str(cfg_obj.get("data_dir") or "").strip()
+                if raw_dd:
+                    dd = Path(raw_dd)
+                    dd.mkdir(parents=True, exist_ok=True)
+                    return dd
+            except Exception:
+                pass
+
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         try:
@@ -65,26 +100,40 @@ def _resolve_work_base_dir() -> Path:
             return exe_dir
         except OSError:
             local_app = os.environ.get("LOCALAPPDATA") or str(Path.home())
-            fallback = Path(local_app) / "Gestor_OPP"
+            fallback = Path(local_app) / "Gestor_OPP_SIAF"
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
-    return Path(__file__).resolve().parent
+
+    if here.name.lower() == "app" and (here.parent / "config.json").exists():
+        return here.parent
+    return here
 
 
 def _resolve_selectores_file() -> Path:
     """
-    Resuelve selectores_siaf.json priorizando una copia editable junto al .exe
-    y usando el archivo embebido en sys._MEIPASS cuando corre compilado con PyInstaller.
+    Resuelve selectores_siaf.json priorizando <install_dir>\\app\\selectores_siaf.json,
+    luego la carpeta del módulo actual, la carpeta del .exe y finalmente sys._MEIPASS.
     """
+    candidatos: List[Path] = []
+    env_inst = str(os.environ.get("GESTOR_OPP_INSTALL_DIR") or "").strip()
+    if env_inst:
+        candidatos.append(Path(env_inst) / "app" / "selectores_siaf.json")
+        candidatos.append(Path(env_inst) / "selectores_siaf.json")
+
     if getattr(sys, "frozen", False):
-        exe_sel = Path(sys.executable).resolve().parent / "selectores_siaf.json"
-        if exe_sel.exists():
-            return exe_sel
-        meipass = getattr(sys, "_MEIPASS", "")
-        if meipass:
-            bundle_sel = Path(meipass) / "selectores_siaf.json"
-            if bundle_sel.exists():
-                return bundle_sel
+        exe_dir = Path(sys.executable).resolve().parent
+        candidatos.append(exe_dir / "app" / "selectores_siaf.json")
+        candidatos.append(exe_dir / "selectores_siaf.json")
+
+    candidatos.append(Path(__file__).resolve().parent / "selectores_siaf.json")
+
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidatos.append(Path(meipass) / "selectores_siaf.json")
+
+    for path in candidatos:
+        if path.exists():
+            return path
     return Path(__file__).resolve().parent / "selectores_siaf.json"
 
 
@@ -116,6 +165,17 @@ def lanzar_navegador_siaf(pw: Any, headless: bool = False) -> Any:
     )
 
 
+def _build_work_dirs(base: Path) -> Dict[str, Path]:
+    return {
+        "cola_notas": base / "datos" / "cola_notas",
+        "gastos": base / "datos" / "reportes_siaf" / "gastos",
+        "ingresos": base / "datos" / "reportes_siaf" / "ingresos",
+        "marco_presupuestal": base / "datos" / "reportes_siaf" / "marco_presupuestal",
+        "ejecucion_ccp": base / "datos" / "reportes_siaf" / "ejecucion_ccp",
+        "logs": base / "logs",
+    }
+
+
 BASE_DIR = _resolve_work_base_dir()
 SELECTORES_FILE = _resolve_selectores_file()
 DEFAULT_LOGIN_URL = "https://apps4.mineco.gob.pe/siafadmapp/login"
@@ -125,14 +185,22 @@ _API_ACTION_SYNC_NOTA = "update" + "Bot" + "SiafEstado"
 _API_FIELD_ESTADO_SIAF = "estado_" + "bot" + "_siaf"
 _LEGACY_BATCH_PREFIX = "lote_" + "bot" + "_siaf"
 
-WORK_DIRS = {
-    "cola_notas": BASE_DIR / "datos" / "cola_notas",
-    "gastos": BASE_DIR / "datos" / "reportes_siaf" / "gastos",
-    "ingresos": BASE_DIR / "datos" / "reportes_siaf" / "ingresos",
-    "marco_presupuestal": BASE_DIR / "datos" / "reportes_siaf" / "marco_presupuestal",
-    "ejecucion_ccp": BASE_DIR / "datos" / "reportes_siaf" / "ejecucion_ccp",
-    "logs": BASE_DIR / "logs",
-}
+WORK_DIRS = _build_work_dirs(BASE_DIR)
+
+
+def refresh_work_dirs(new_base: Optional[Path] = None) -> Path:
+    """Actualiza BASE_DIR y WORK_DIRS en memoria cuando el usuario cambia data_dir."""
+    global BASE_DIR, SELECTORES_FILE
+    if new_base is not None:
+        os.environ["GESTOR_OPP_DATA_DIR"] = str(new_base)
+        BASE_DIR = Path(new_base)
+    else:
+        BASE_DIR = _resolve_work_base_dir()
+    WORK_DIRS.clear()
+    WORK_DIRS.update(_build_work_dirs(BASE_DIR))
+    SELECTORES_FILE = _resolve_selectores_file()
+    asegurar_carpetas()
+    return BASE_DIR
 
 REPORTES_MENU = [
     ("1", "reporte_gastos", "Reporte de Gastos"),
@@ -1258,6 +1326,366 @@ def _existe_clasificador_en_grid_etapa1(
     return False
 
 
+def _buscar_fila_meta_en_cadena_programatica(
+    page: Page,
+    grid_selector: str,
+    sec_func: str,
+    max_paginas: int = 100,
+) -> Tuple[Optional[Locator], Dict[str, str]]:
+    """
+    Busca una Meta en #gridCadenaProgramatica leyendo EXCLUSIVAMENTE la columna 'Sec Func.'
+    (excluyendo explícitamente la columna 'Meta' que contiene '00001').
+    Estrategia de paginación:
+      1) Intenta seleccionar el valor máximo disponible en select.ui-pg-selbox.
+      2) Calcula pag_estimada = max(1, (int(sec_func) - 1) // filas_por_pagina + 1),
+         salta directamente escribiendo en input.ui-pg-input + Enter y evalúa la página.
+      3) Si no aparece en pag_estimada, compara int(sec_func) contra el primer y último
+         Sec Func. de la página actual para retroceder (pag - 1) o avanzar (pag + 1).
+      4) Lleva un conjunto paginas_visitadas y, si aún no aparece (por ordenamiento distinto),
+         recorre las páginas faltantes desde la 1 hasta sp_1_... usando el botón Siguiente
+         (td.ui-pg-button[id^='next_']:not(.ui-state-disabled)) o input.ui-pg-input + Enter
+         esperando a que cambie el valor de input.ui-pg-input antes de leer cada página.
+    """
+    target_sf = str(sec_func or "").strip().zfill(4)
+    if not target_sf:
+        return None, {}
+    target_int: Optional[int] = int(target_sf) if target_sf.isdigit() else None
+
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+
+    # 1) Intentar ampliar el tamaño de página en select.ui-pg-selbox al máximo disponible
+    try:
+        sel_box = page.locator(f"{gbox_sel} select.ui-pg-selbox").first
+        if sel_box.count() > 0 and sel_box.is_visible():
+            max_opt = page.evaluate(
+                """(gboxSel) => {
+                    const sel = document.querySelector(gboxSel + ' select.ui-pg-selbox');
+                    if (!sel) return null;
+                    const cur = String(sel.value || '').trim();
+                    let bestVal = '';
+                    let bestNum = -1;
+                    for (const opt of Array.from(sel.options)) {
+                        const raw = String(opt.value || opt.textContent || '').trim();
+                        const n = parseInt(raw, 10);
+                        if (!isNaN(n) && n > bestNum) {
+                            bestNum = n;
+                            bestVal = String(opt.value);
+                        }
+                    }
+                    return { cur, bestVal, bestNum };
+                }""",
+                gbox_sel,
+            )
+            if isinstance(max_opt, dict) and max_opt.get("bestVal") and max_opt.get("bestVal") != max_opt.get("cur"):
+                sel_box.select_option(str(max_opt["bestVal"]), timeout=5000)
+                esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+                page.wait_for_timeout(200)
+    except Exception:
+        pass
+
+    js_inspect_page = """({ gridSelector, gboxSel, targetSf }) => {
+        const table = document.querySelector(gridSelector);
+        if (!table) return null;
+
+        let secIdx = -1;
+        let prgIdx = -1;
+        let finIdx = -1;
+        let secThId = '';
+
+        const gbox = document.querySelector(gboxSel);
+        if (gbox) {
+            const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+            for (let i = 0; i < ths.length; i++) {
+                const idAttr = String(ths[i].id || '').trim();
+                const idLow = idAttr.toLowerCase();
+                const normTxt = String(ths[i].textContent || '')
+                    .replace(/[\\s\\r\\n.]+/g, '')
+                    .toLowerCase();
+
+                // Excluir explícitamente la columna 'Meta' (contiene 00001, no Sec Func.)
+                const isExcludedMeta = (normTxt === 'meta' || idLow.endsWith('_meta'));
+                if (
+                    secIdx < 0 &&
+                    !isExcludedMeta &&
+                    idAttr &&
+                    (
+                        normTxt === 'secfunc' ||
+                        idLow.includes('secfunc') ||
+                        idLow.includes('sec_func')
+                    )
+                ) {
+                    secIdx = i;
+                    secThId = idAttr;
+                }
+                if (
+                    prgIdx < 0 && (
+                        normTxt === 'prg' ||
+                        normTxt.startsWith('programa') ||
+                        idLow.includes('programa') ||
+                        idLow.endsWith('_prg')
+                    )
+                ) {
+                    prgIdx = i;
+                }
+                if (
+                    finIdx < 0 && (
+                        normTxt === 'finalidad' ||
+                        normTxt.includes('finalidad') ||
+                        idLow.includes('finalidad')
+                    )
+                ) {
+                    finIdx = i;
+                }
+            }
+        }
+
+        // Leer estado del paginador actual
+        let curPage = 1;
+        let totalPages = 1;
+        let rowsPerPage = 10;
+        if (gbox) {
+            const inp = gbox.querySelector('input.ui-pg-input');
+            if (inp) {
+                const p = parseInt(String(inp.value || '').trim(), 10);
+                if (!isNaN(p) && p >= 1) curPage = p;
+            }
+            const sp = gbox.querySelector("span[id^='sp_1_']");
+            if (sp) {
+                const tp = parseInt(String(sp.textContent || '').replace(/[^0-9]/g, ''), 10);
+                if (!isNaN(tp) && tp >= 1) totalPages = tp;
+            }
+            const sel = gbox.querySelector('select.ui-pg-selbox');
+            if (sel) {
+                const rpp = parseInt(String(sel.value || '').trim(), 10);
+                if (!isNaN(rpp) && rpp >= 1) rowsPerPage = rpp;
+            }
+        }
+
+        const rows = Array.from(table.querySelectorAll('tr.jqgrow'));
+        const firstRowSig = rows.length > 0 ? String(rows[0].id || rows[0].textContent || '').slice(0, 80) : '';
+        let firstSecInt = null;
+        let lastSecInt = null;
+        let foundMatch = null;
+
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+            const row = rows[rIdx];
+            const cells = Array.from(row.querySelectorAll('td'));
+            let secCell = null;
+
+            // 1) Coincidencia exacta por aria-describedby igual al th[id] de Sec Func. (excluyendo _meta)
+            for (let c = 0; c < cells.length; c++) {
+                const desc = String(cells[c].getAttribute('aria-describedby') || '').trim();
+                const descLow = desc.toLowerCase();
+                if (descLow.endsWith('_meta')) continue;
+                if (
+                    (secThId && desc === secThId) ||
+                    descLow.includes('secfunc') ||
+                    descLow.includes('sec_func')
+                ) {
+                    secCell = cells[c];
+                    break;
+                }
+            }
+            // 2) Fallback exclusivo al índice del encabezado Sec Func.
+            if (!secCell && secIdx >= 0 && secIdx < cells.length) {
+                secCell = cells[secIdx];
+            }
+            if (!secCell) continue;
+
+            const rawSec = String(secCell.textContent || '').trim();
+            if (!rawSec) continue;
+            const isDigits = /^\\d+$/.test(rawSec);
+            const normSec = isDigits ? rawSec.padStart(4, '0') : rawSec;
+            if (isDigits) {
+                const secNum = parseInt(rawSec, 10);
+                if (firstSecInt === null) firstSecInt = secNum;
+                lastSecInt = secNum;
+            }
+
+            if (normSec === targetSf && !foundMatch) {
+                let prgVal = '';
+                let finVal = '';
+                for (let c = 0; c < cells.length; c++) {
+                    const desc = String(cells[c].getAttribute('aria-describedby') || '').toLowerCase();
+                    const val = String(cells[c].textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!prgVal && (c === prgIdx || desc.includes('programa') || desc.endsWith('_prg'))) {
+                        prgVal = val;
+                    }
+                    if (!finVal && (c === finIdx || desc.includes('finalidad'))) {
+                        finVal = val;
+                    }
+                }
+                foundMatch = {
+                    rowIndex: rIdx,
+                    rowId: String(row.id || ''),
+                    sec_func: normSec,
+                    prg: prgVal,
+                    finalidad: finVal,
+                };
+            }
+        }
+
+        return {
+            found: Boolean(foundMatch),
+            match: foundMatch,
+            curPage,
+            totalPages,
+            rowsPerPage: rowsPerPage || rows.length || 10,
+            rowCount: rows.length,
+            firstSecInt,
+            lastSecInt,
+            firstRowSig,
+        };
+    }"""
+
+    def _leer_pagina_actual() -> Dict[str, Any]:
+        data = page.evaluate(
+            js_inspect_page,
+            {
+                "gridSelector": grid_selector,
+                "gboxSel": gbox_sel,
+                "targetSf": target_sf,
+            },
+        )
+        return data if isinstance(data, dict) else {}
+
+    def _construir_resultado(data: Dict[str, Any]) -> Tuple[Locator, Dict[str, str]]:
+        match = data.get("match") or {}
+        row_id = str(match.get("rowId") or "").strip()
+        row_idx = int(match.get("rowIndex") or 0)
+        info = {
+            "sec_func": str(match.get("sec_func") or target_sf),
+            "prg": str(match.get("prg") or ""),
+            "finalidad": str(match.get("finalidad") or ""),
+        }
+        if row_id:
+            loc = page.locator(f"{grid_selector} tr.jqgrow[id='{row_id}']").first
+            if loc.count() > 0:
+                return loc, info
+        return page.locator(f"{grid_selector} tr.jqgrow").nth(row_idx), info
+
+    def _esperar_cambio_pagina(pagina_anterior: int, sig_anterior: str, pagina_esperada: Optional[int] = None) -> None:
+        esperar_ajax_y_grid(page, grid_selector, timeout_ms=12000)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            snap = page.evaluate(
+                """({ gridSelector, gboxSel }) => {
+                    const gbox = document.querySelector(gboxSel);
+                    const inp = gbox ? gbox.querySelector('input.ui-pg-input') : null;
+                    const p = inp ? parseInt(String(inp.value || '').trim(), 10) : NaN;
+                    const firstRow = document.querySelector(gridSelector + ' tr.jqgrow');
+                    const sig = firstRow ? String(firstRow.id || firstRow.textContent || '').slice(0, 80) : '';
+                    return { page: isNaN(p) ? null : p, sig };
+                }""",
+                {"gridSelector": grid_selector, "gboxSel": gbox_sel},
+            )
+            cur_p = snap.get("page") if isinstance(snap, dict) else None
+            cur_sig = str(snap.get("sig") or "") if isinstance(snap, dict) else ""
+            if pagina_esperada is not None and cur_p == pagina_esperada:
+                if cur_p == pagina_anterior or cur_sig != sig_anterior:
+                    break
+            elif cur_p is not None and cur_p != pagina_anterior:
+                break
+            elif cur_sig and cur_sig != sig_anterior:
+                break
+            page.wait_for_timeout(120)
+        esperar_ajax_y_grid(page, grid_selector, timeout_ms=8000)
+
+    def _ir_a_pagina(destino: int, cur_data: Dict[str, Any], usar_boton_next: bool = False) -> Dict[str, Any]:
+        cur_p = int(cur_data.get("curPage") or 1)
+        sig_prev = str(cur_data.get("firstRowSig") or "")
+        if cur_p == destino:
+            return cur_data
+
+        if usar_boton_next and destino == cur_p + 1:
+            next_btn = page.locator(f"{gbox_sel} td.ui-pg-button[id^='next_']:not(.ui-state-disabled)").first
+            if next_btn.count() > 0:
+                next_btn.click(timeout=5000)
+                _esperar_cambio_pagina(cur_p, sig_prev, pagina_esperada=destino)
+                return _leer_pagina_actual()
+
+        pg_input = page.locator(f"{gbox_sel} input.ui-pg-input").first
+        if pg_input.count() > 0 and pg_input.is_visible():
+            pg_input.click(timeout=4000)
+            pg_input.fill(str(destino), timeout=4000)
+            pg_input.press("Enter", timeout=4000)
+            _esperar_cambio_pagina(cur_p, sig_prev, pagina_esperada=destino)
+            return _leer_pagina_actual()
+
+        # Fallback por botón Siguiente si no hay input.ui-pg-input visible
+        if destino > cur_p:
+            next_btn = page.locator(f"{gbox_sel} td.ui-pg-button[id^='next_']:not(.ui-state-disabled)").first
+            if next_btn.count() > 0:
+                next_btn.click(timeout=5000)
+                _esperar_cambio_pagina(cur_p, sig_prev)
+                return _leer_pagina_actual()
+
+        return _leer_pagina_actual()
+
+    # Leer estado inicial (filas por página, total de páginas, página actual)
+    cur_data = _leer_pagina_actual()
+    if not cur_data:
+        return None, {}
+
+    total_paginas = min(max_paginas, max(1, int(cur_data.get("totalPages") or 1)))
+    filas_por_pagina = max(1, int(cur_data.get("rowsPerPage") or cur_data.get("rowCount") or 10))
+    paginas_visitadas: set[int] = set()
+
+    # 2) Salto directo a página estimada
+    if target_int is not None and total_paginas > 1:
+        pag_estimada = min(total_paginas, max(1, (target_int - 1) // filas_por_pagina + 1))
+        if int(cur_data.get("curPage") or 1) != pag_estimada:
+            print(
+                f"    [Etapa 1] Saltando a página estimada {pag_estimada}/{total_paginas} "
+                f"en {grid_selector} (Sec Func={target_sf}, {filas_por_pagina} filas/pág.)..."
+            )
+            cur_data = _ir_a_pagina(pag_estimada, cur_data)
+
+    cur_p = int(cur_data.get("curPage") or 1)
+    paginas_visitadas.add(cur_p)
+    if cur_data.get("found"):
+        return _construir_resultado(cur_data)
+
+    # 3) Búsqueda direccional comparando int(sec_func) contra primer y último Sec Func. de la página actual
+    first_sec = cur_data.get("firstSecInt")
+    last_sec = cur_data.get("lastSecInt")
+    if target_int is not None and total_paginas > 1:
+        if isinstance(first_sec, int) and target_int < first_sec:
+            # Retroceder página por página (pag - 1) hasta llegar a la página 1
+            for p_dest in range(cur_p - 1, 0, -1):
+                if p_dest in paginas_visitadas:
+                    continue
+                cur_data = _ir_a_pagina(p_dest, cur_data)
+                cur_p = int(cur_data.get("curPage") or p_dest)
+                paginas_visitadas.add(cur_p)
+                if cur_data.get("found"):
+                    return _construir_resultado(cur_data)
+        elif isinstance(last_sec, int) and target_int > last_sec:
+            # Avanzar página por página (pag + 1) hasta total_paginas
+            for p_dest in range(cur_p + 1, total_paginas + 1):
+                if p_dest in paginas_visitadas:
+                    continue
+                cur_data = _ir_a_pagina(p_dest, cur_data, usar_boton_next=True)
+                cur_p = int(cur_data.get("curPage") or p_dest)
+                paginas_visitadas.add(cur_p)
+                if cur_data.get("found"):
+                    return _construir_resultado(cur_data)
+
+    # 4) Fallback completo: revisar cualquier página faltante desde la 1 hasta total_paginas
+    paginas_faltantes = [p for p in range(1, total_paginas + 1) if p not in paginas_visitadas]
+    for p_dest in paginas_faltantes:
+        cur_p_now = int(cur_data.get("curPage") or 1)
+        cur_data = _ir_a_pagina(p_dest, cur_data, usar_boton_next=(p_dest == cur_p_now + 1))
+        cur_p_after = int(cur_data.get("curPage") or p_dest)
+        paginas_visitadas.add(cur_p_after)
+        paginas_visitadas.add(p_dest)
+        if cur_data.get("found"):
+            return _construir_resultado(cur_data)
+
+    return None, {}
+
+
 def ejecutar_etapa1_clasificadores(
     page: Page,
     nota: Dict[str, Any],
@@ -1271,8 +1699,10 @@ def ejecutar_etapa1_clasificadores(
       - No se ejecuta por defecto si todas las partidas traen requiere_etapa1=False
         y no se pasó --forzar-etapa1.
       - Si una o más partidas requieren Etapa 1 (o en fallback automático desde Etapa 2),
-        verifica primero #gridClasificadoresGasto validando Rubro (Rb) + Clasificador
-        (recorriendo todas las páginas del jqGrid) y solo incorpora las que realmente falten.
+        ubica la fila de la Meta en #gridCadenaProgramatica por coincidencia exacta en
+        la columna 'Sec Func' (recorriendo páginas), verifica primero
+        #gridClasificadoresGasto validando Rubro (Rb) + Clasificador y solo incorpora
+        las que realmente falten.
       - Cierra siempre el modal "Clasificadores de Gasto" en bloque finally al terminar
         cada meta y al salir de Etapa 1.
     """
@@ -1320,11 +1750,20 @@ def ejecutar_etapa1_clasificadores(
 
     try:
         for sec_func, clasificadores in por_meta.items():
-            fila_meta = buscar_fila_jqgrid(page, cfg["grid_metas"], sec_func=sec_func)
+            fila_meta, meta_info = _buscar_fila_meta_en_cadena_programatica(
+                page, cfg["grid_metas"], sec_func=sec_func
+            )
             if fila_meta is None:
                 raise RuntimeError(
-                    f"[Etapa 1] No se encontró la Meta {sec_func} en {cfg['grid_metas']}."
+                    f"[Etapa 1] No se encontró la Meta (Sec Func={sec_func}) en {cfg['grid_metas']}."
                 )
+
+            print(
+                f"  [Etapa 1] Abriendo Clasif. de "
+                f"SecFunc={meta_info.get('sec_func', sec_func)}, "
+                f"Prg={meta_info.get('prg', '')}, "
+                f"Finalidad={meta_info.get('finalidad', '')}"
+            )
 
             link_clasif = fila_meta.locator(cfg["link_clasif_en_fila"]).first
             link_clasif.scroll_into_view_if_needed(timeout=3000)
@@ -1390,7 +1829,39 @@ def ejecutar_etapa1_clasificadores(
 
                     chk = fila_add.locator(cfg["modal_checkbox"]).first
                     chk.scroll_into_view_if_needed(timeout=3000)
-                    chk.check(timeout=5000)
+                    try:
+                        chk.check(force=True, timeout=5000)
+                    except Exception:
+                        chk.click(force=True, timeout=5000)
+                    page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        print(
+                            f"    [AVISO][Etapa 1] Checkbox no quedó marcado en el primer intento para {clasif}; "
+                            "reintentando clic directo en celda/input..."
+                        )
+                        try:
+                            chk.click(force=True, timeout=5000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        try:
+                            chk.locator("xpath=..").click(force=True, timeout=5000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(150)
+
+                    if not chk.is_checked():
+                        raise RuntimeError(
+                            f"[Etapa 1] No se pudo marcar el checkbox {cfg['modal_checkbox']} "
+                            f"para Meta {sec_func} / Rubro {rubro_cod} / {clasif} en {cfg['modal_grid_agregar']}."
+                        )
+                    print(
+                        f"    [INFO][Etapa 1] Checkbox confirmado marcado para {clasif} "
+                        f"en {cfg['modal_grid_agregar']}."
+                    )
 
                     if dry_run:
                         print(
@@ -1400,11 +1871,150 @@ def ejecutar_etapa1_clasificadores(
                         confirmar_dialogo_visible(page, "Cancelar", timeout_ms=4000, obligatorio=False, selectores=selectores)
                         incorporados.append(f"DRYRUN:{sec_func}:{rubro_cod}:{clasif}")
                     else:
-                        if not confirmar_dialogo_visible(page, "Guardar", timeout_ms=6000, obligatorio=False, selectores=selectores):
-                            confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=True, selectores=selectores)
-                        confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=False, selectores=selectores)
+                        # 1) Pulsar botón Guardar del diálogo superior activo (.last)
+                        btn_guardar = page.locator("div.ui-dialog:visible button:has-text('Guardar')").last
+                        btn_guardar.wait_for(state="visible", timeout=6000)
+                        btn_guardar.scroll_into_view_if_needed(timeout=3000)
+                        btn_guardar.click(timeout=8000)
+                        print(
+                            f"    [INFO][Etapa 1] Clic en Guardar ejecutado para "
+                            f"Meta {sec_func} / Rubro {rubro_cod} / {clasif}."
+                        )
+
+                        # 2) Esperar hasta 5 s por diálogo de confirmación/alerta del SIAF,
+                        #    imprimir texto visible y confirmar popups sucesivos (Si -> Aceptar o Aceptar)
+                        modal_add_grid = page.locator(cfg["modal_grid_agregar"]).first
+                        deadline_popup = time.monotonic() + 5.0
+                        popup_atendido = False
+
+                        for _paso_dlg in range(5):
+                            # Esperar aparición de popup de confirmación/alerta distinto al modal de agregar/listado
+                            top_popup_btn = None
+                            top_popup_text = ""
+                            wait_limit = deadline_popup if _paso_dlg == 0 else (time.monotonic() + 3.0)
+
+                            while time.monotonic() < wait_limit:
+                                info_dlg = page.evaluate(
+                                    """({ gridExistSel, gridAddSel }) => {
+                                        const dialogs = Array.from(document.querySelectorAll('div.ui-dialog'))
+                                            .filter((d) => {
+                                                const st = window.getComputedStyle(d);
+                                                return st.display !== 'none' && st.visibility !== 'hidden' && d.offsetParent !== null;
+                                            });
+                                        if (dialogs.length === 0) return null;
+                                        // Ordenar por z-index ascendente y tomar el superior
+                                        dialogs.sort((a, b) => (parseInt(window.getComputedStyle(a).zIndex || '0', 10) || 0) - (parseInt(window.getComputedStyle(b).zIndex || '0', 10) || 0));
+                                        const top = dialogs[dialogs.length - 1];
+                                        const isMainGrid = Boolean(top.querySelector(gridExistSel));
+                                        const isAddGrid = Boolean(top.querySelector(gridAddSel));
+                                        if (isMainGrid || isAddGrid) return null;
+                                        const contentEl = top.querySelector('.ui-dialog-content') || top;
+                                        const msg = String(contentEl.innerText || contentEl.textContent || '')
+                                            .replace(/\\s+/g, ' ').trim();
+                                        const btns = Array.from(top.querySelectorAll('button')).map((b) =>
+                                            String(b.innerText || b.textContent || '').trim()
+                                        );
+                                        return { msg, btns };
+                                    }""",
+                                    {
+                                        "gridExistSel": cfg["grid_clasificadores_existentes"],
+                                        "gridAddSel": cfg["modal_grid_agregar"],
+                                    },
+                                )
+                                if info_dlg:
+                                    top_popup_text = str(info_dlg.get("msg") or "").strip()
+                                    btns_list = [str(b).strip() for b in (info_dlg.get("btns") or [])]
+                                    for objetivo in ("Si", "Sí", "Aceptar"):
+                                        if any(b.lower() == objetivo.lower() for b in btns_list):
+                                            top_popup_btn = objetivo
+                                            break
+                                    if top_popup_btn is None and btns_list:
+                                        for objetivo in ("Si", "Sí", "Aceptar"):
+                                            if any(objetivo.lower() in b.lower() for b in btns_list):
+                                                top_popup_btn = objetivo
+                                                break
+                                    break
+                                # Si el modal de agregar ya cerró y no hay popup pendiente tras 1s, continuar
+                                try:
+                                    if _paso_dlg > 0 and not modal_add_grid.is_visible():
+                                        break
+                                except Exception:
+                                    pass
+                                page.wait_for_timeout(150)
+
+                            if top_popup_text:
+                                print(f"    [INFO][Etapa 1] Mensaje SIAF: {top_popup_text}")
+
+                            if top_popup_btn:
+                                popup_atendido = True
+                                loc_btn = page.locator(
+                                    f"div.ui-dialog:visible button:has-text('{top_popup_btn}')"
+                                ).last
+                                loc_btn.wait_for(state="visible", timeout=4000)
+                                loc_btn.click(timeout=6000)
+                                try:
+                                    page.wait_for_load_state("networkidle", timeout=4000)
+                                except Exception:
+                                    pass
+                                esperar_ajax_y_grid(page, timeout_ms=8000)
+                                page.wait_for_timeout(200)
+                            else:
+                                break
+
+                        if not popup_atendido:
+                            try:
+                                page.wait_for_load_state("networkidle", timeout=4000)
+                            except Exception:
+                                pass
+                            esperar_ajax_y_grid(page, timeout_ms=8000)
+
+                        # Esperar cierre del modal de agregar clasificador (#gridAddClasificadorGasto)
+                        try:
+                            modal_add_grid.wait_for(state="hidden", timeout=6000)
+                        except Exception:
+                            # Si el modal de agregar quedó abierto (p. ej. alerta de validación SIAF), cerrarlo para verificar el grid principal
+                            try:
+                                top_cancel = page.locator("div.ui-dialog:visible button:has-text('Cancelar')").last
+                                if top_cancel.is_visible():
+                                    top_cancel.click(timeout=3000)
+                                    modal_add_grid.wait_for(state="hidden", timeout=4000)
+                            except Exception:
+                                pass
+
                         esperar_ajax_y_grid(page, cfg["grid_clasificadores_existentes"], timeout_ms=12000)
-                        print(f"    [OK][Etapa 1] Clasificador {clasif} incorporado a Meta {sec_func} (Rubro {rubro_cod}).")
+
+                        # 3) Verificación obligatoria post-guardado en #gridClasificadoresGasto (todas las páginas)
+                        confirmado_en_grid = _existe_clasificador_en_grid_etapa1(
+                            page,
+                            cfg["grid_clasificadores_existentes"],
+                            rubro_cod=rubro_cod,
+                            clasificador_cod=clasif,
+                        )
+                        if not confirmado_en_grid:
+                            req_code_err = str(
+                                nota.get("numero_requerimiento")
+                                or nota.get("requerimiento_id")
+                                or sec_func
+                            )
+                            WORK_DIRS["logs"].mkdir(parents=True, exist_ok=True)
+                            shot_path = (
+                                WORK_DIRS["logs"]
+                                / f"error_etapa1_{sanitize_filename(req_code_err)}.png"
+                            )
+                            try:
+                                page.screenshot(path=str(shot_path), full_page=True)
+                                print(f"    [ERROR][Etapa 1] Captura guardada en: {shot_path}")
+                            except Exception:
+                                pass
+                            raise RuntimeError(
+                                f"[Etapa 1] La partida Meta {sec_func} / Rubro {rubro_cod} / {clasif} "
+                                "no quedó grabada tras pulsar Guardar"
+                            )
+
+                        print(
+                            f"    [OK][Etapa 1] Confirmado en {cfg['grid_clasificadores_existentes']}: "
+                            f"Clasificador {clasif} incorporado a Meta {sec_func} (Rubro {rubro_cod})."
+                        )
                         incorporados.append(f"{sec_func}:{rubro_cod}:{clasif}")
             finally:
                 # Cerrar siempre el modal "Clasificadores de Gasto" y esperar desaparición del overlay
@@ -1552,14 +2162,406 @@ def _agregar_partida_en_submodal_etapa2(
     return used_fallback
 
 
+def _monto_entero_puro(valor: Any) -> str:
+    """Convierte cualquier monto numérico a cadena de entero puro (sin decimales ni separadores)."""
+    return str(int(round(float(valor or 0))))
+
+
+def _leer_marco_disponible_fila_grid_gasto(
+    page: Page,
+    grid_selector: str,
+    fila_loc: Locator,
+) -> Optional[float]:
+    """
+    Lee el valor numérico real de la columna 'Marco Disponible' para una fila de #gridGasto
+    usando los encabezados th[id] / aria-describedby de #gbox_gridGasto.
+    """
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+    try:
+        res = fila_loc.evaluate(
+            """(tr, gboxSel) => {
+                const normText = (s) =>
+                    String(s || '')
+                        .normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .replace(/\\s+/g, ' ')
+                        .trim()
+                        .toLowerCase();
+
+                const parseSiafNumber = (raw) => {
+                    let s = String(raw || '').trim();
+                    if (!s) return null;
+                    let neg = false;
+                    if (s.startsWith('(') && s.endsWith(')')) {
+                        neg = true;
+                        s = s.slice(1, -1).trim();
+                    }
+                    s = s.replace(/[\\u2212\\u2013\\u2014]/g, '-');
+                    s = s.replace(/S\\//gi, '').replace(/[\\s\\u00A0]/g, '');
+                    if (s.startsWith('-')) {
+                        neg = true;
+                        s = s.slice(1);
+                    } else if (s.endsWith('-')) {
+                        neg = true;
+                        s = s.slice(0, -1);
+                    }
+                    if (!s || !/[0-9]/.test(s)) return null;
+
+                    const hasComma = s.includes(',');
+                    const hasDot = s.includes('.');
+                    if (hasComma && hasDot) {
+                        if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                            s = s.replace(/\\./g, '').replace(',', '.');
+                        } else {
+                            s = s.replace(/,/g, '');
+                        }
+                    } else if (hasComma) {
+                        const parts = s.split(',');
+                        if (parts.length === 2 && parts[1].length <= 2) {
+                            s = parts[0] + '.' + parts[1];
+                        } else {
+                            s = s.replace(/,/g, '');
+                        }
+                    }
+                    const num = parseFloat(s);
+                    if (!Number.isFinite(num)) return null;
+                    return neg ? -Math.abs(num) : num;
+                };
+
+                let colId = '';
+                let colIdx = -1;
+                const gbox = document.querySelector(gboxSel);
+                if (gbox) {
+                    const ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+                    // Prioridad 1: coincidencia explícita "marco disponible" / "marco disp"
+                    for (let i = 0; i < ths.length; i++) {
+                        const txt = normText(ths[i].textContent || '');
+                        const idLow = String(ths[i].id || '').toLowerCase();
+                        if (
+                            (txt.includes('marco') && (txt.includes('disponible') || txt.includes('disp'))) ||
+                            idLow.includes('marcodisp') ||
+                            idLow.includes('marco_disp') ||
+                            idLow.includes('saldomarco')
+                        ) {
+                            colId = String(ths[i].id || '');
+                            colIdx = i;
+                            break;
+                        }
+                    }
+                    // Prioridad 2: cualquier columna "disponible"
+                    if (colIdx < 0) {
+                        for (let i = 0; i < ths.length; i++) {
+                            const txt = normText(ths[i].textContent || '');
+                            const idLow = String(ths[i].id || '').toLowerCase();
+                            if (txt.includes('disponible') || idLow.includes('disponible') || idLow.includes('saldodisp')) {
+                                colId = String(ths[i].id || '');
+                                colIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                const tds = Array.from(tr.querySelectorAll('td'));
+                let cell = null;
+                if (colId) {
+                    cell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === colId) || null;
+                }
+                if (!cell) {
+                    cell = tds.find((td) => {
+                        const desc = String(td.getAttribute('aria-describedby') || '').toLowerCase();
+                        return (
+                            desc.includes('marcodisp') ||
+                            desc.includes('marco_disp') ||
+                            desc.includes('disponible') ||
+                            desc.includes('saldomarco') ||
+                            desc.includes('saldodisp')
+                        );
+                    }) || null;
+                }
+                if (!cell && colIdx >= 0 && colIdx < tds.length) {
+                    cell = tds[colIdx];
+                }
+                if (!cell) return null;
+                const val = parseSiafNumber(cell.textContent || '');
+                return val;
+            }""",
+            gbox_sel,
+        )
+        if res is None:
+            return None
+        return float(res)
+    except Exception:
+        return None
+
+
+def _inspeccionar_dialogo_alerta_etapa2(page: Page) -> Optional[Dict[str, str]]:
+    """
+    Verifica si existe un diálogo modal jQuery UI visible (div.ui-dialog:visible)
+    distinto del modal principal de Nota de Modificación Presupuestal.
+    """
+    try:
+        alerta = page.evaluate(
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                        return false;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+                const dlgs = Array.from(document.querySelectorAll('div.ui-dialog')).filter(isVisible);
+                for (let i = dlgs.length - 1; i >= 0; i--) {
+                    const dlg = dlgs[i];
+                    if (
+                        dlg.querySelector(
+                            '#gridGasto, #btnGuardarNotaModificatoria, #txtJustificacion, #gridGastoClasificador'
+                        )
+                    ) {
+                        continue;
+                    }
+                    const titleEl = dlg.querySelector('.ui-dialog-title');
+                    const contentEl = dlg.querySelector('.ui-dialog-content');
+                    const title = String(titleEl ? (titleEl.innerText || titleEl.textContent || '') : '')
+                        .replace(/\\s+/g, ' ')
+                        .trim();
+                    const body = String(
+                        contentEl ? (contentEl.innerText || contentEl.textContent || '') : (dlg.innerText || '')
+                    )
+                        .replace(/\\s+/g, ' ')
+                        .trim();
+                    if (title || body) {
+                        return { title: title || 'Alerta SIAF', body: body || title };
+                    }
+                }
+                return null;
+            }"""
+        )
+        return alerta if isinstance(alerta, dict) else None
+    except Exception:
+        return None
+
+
+def _es_alerta_marco_disponible(alerta: Optional[Dict[str, str]]) -> bool:
+    """Devuelve True si el diálogo SIAF corresponde a exceso sobre Marco Disponible."""
+    if not alerta:
+        return False
+    raw = f"{alerta.get('title', '')} {alerta.get('body', '')}"
+    norm = (
+        raw.lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    return "marco disponible" in norm and (
+        "menor o igual" in norm or "anulacion" in norm or "monto" in norm
+    )
+
+
+def _es_alerta_error_etapa2(alerta: Optional[Dict[str, str]]) -> bool:
+    """Devuelve True si el diálogo SIAF es de error o validación (y no una confirmación normal)."""
+    if not alerta:
+        return False
+    title_norm = (
+        str(alerta.get("title") or "")
+        .lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    body_norm = (
+        str(alerta.get("body") or "")
+        .lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
+    if re.search(r"(error|alerta|advertencia|validac)", title_norm):
+        return True
+    if re.search(
+        r"(debe ser|no puede|excede|insuficiente|invalido|supera|negativo|obligatorio|error|desbalance|no coinciden|diferencia|marco disponible)",
+        body_norm,
+    ):
+        return True
+    return False
+
+
+def _cerrar_alerta_aceptar_etapa2(page: Page, selectores: Dict[str, Any]) -> None:
+    """Cierra el diálogo de alerta visible en Etapa 2 haciendo clic en Aceptar."""
+    sel_aceptar = selectores.get("dialogos_jquery", {}).get(
+        "boton_aceptar_visible", "div.ui-dialog:visible button:has-text('Aceptar')"
+    )
+    try:
+        btn = page.locator(sel_aceptar).last
+        if btn.count() > 0 and btn.is_visible():
+            btn.click(timeout=5000)
+            page.wait_for_timeout(250)
+            return
+    except Exception:
+        pass
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=4000, obligatorio=False, selectores=selectores)
+    page.wait_for_timeout(250)
+
+
+def _fallar_por_error_siaf_etapa2(
+    page: Page,
+    req_code: str,
+    contexto: str,
+    alerta: Dict[str, str],
+) -> None:
+    """Captura pantalla y falla de inmediato con el texto exacto del diálogo de error SIAF."""
+    titulo = str(alerta.get("title") or "Error SIAF").strip()
+    cuerpo = str(alerta.get("body") or "").strip()
+    detalle_msg = f"{titulo}: {cuerpo}" if cuerpo and cuerpo.lower() != titulo.lower() else (cuerpo or titulo)
+    shot = WORK_DIRS["logs"] / f"error_etapa2_{sanitize_filename(req_code)}_{timestamp_slug()}.png"
+    try:
+        page.screenshot(path=str(shot), full_page=True)
+        print(f"  [LOG][Etapa 2] Captura de error SIAF guardada en: {shot}")
+    except Exception:
+        pass
+    print(f"  [ERROR][{contexto}] Diálogo SIAF detectado: {detalle_msg}")
+    raise RuntimeError(f"[{contexto}] SIAF devolvió error — {detalle_msg}")
+
+
+def _digitar_entero_grid_gasto(
+    page: Page,
+    fila_loc: Locator,
+    input_selector: str,
+    monto_entero: int,
+    etiqueta: str,
+) -> None:
+    """
+    Digita un entero puro en una celda de #gridGasto limpiando explícitamente el '0' inicial:
+      click() -> Control+A -> Backspace -> fill(monto_str) -> verifica input_value == monto_str -> Tab.
+    """
+    monto_str = _monto_entero_puro(monto_entero)
+    inp = fila_loc.locator(input_selector).first
+    inp.scroll_into_view_if_needed(timeout=3000)
+
+    for intento in range(2):
+        inp.click(timeout=5000)
+        inp.press("Control+A")
+        inp.press("Backspace")
+        inp.fill(monto_str)
+        actual = str(inp.input_value(timeout=3000) or "").strip()
+        if actual == monto_str:
+            break
+        if intento == 1:
+            # Respaldo directo si la máscara del input dejó restos del '0' inicial
+            inp.evaluate(
+                """(el, val) => {
+                    el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }""",
+                monto_str,
+            )
+            actual = str(inp.input_value(timeout=3000) or "").strip()
+            if actual != monto_str:
+                raise RuntimeError(
+                    f"[{etiqueta}] No se pudo fijar el entero '{monto_str}' en '{input_selector}' "
+                    f"(valor leído: '{actual}')."
+                )
+
+    try:
+        inp.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+    except Exception:
+        pass
+
+    inp.press("Tab")
+    page.wait_for_timeout(250)
+    try:
+        page.wait_for_function(
+            "() => !window.jQuery || window.jQuery.active === 0",
+            timeout=2500,
+        )
+    except Exception:
+        pass
+    page.wait_for_timeout(120)
+
+
+def confirmar_continuar_ajuste_cli(resumen_ajuste: Dict[str, Any]) -> bool:
+    """
+    Respaldo en consola (sin GUI): imprime el desglose completo por partida del ajuste
+    de saldo SIAF y consulta al operador si desea continuar con Verificación, Aprobación y PCA.
+    """
+    nro_nota = resumen_ajuste.get("nro_nota_siaf") or "S/N"
+    req_code = resumen_ajuste.get("numero_requerimiento") or "S/N"
+    rubro_cod = resumen_ajuste.get("rubro_cod") or ""
+    motivo = resumen_ajuste.get("motivo") or ""
+    m_plan = int(round(float(resumen_ajuste.get("monto_planificado") or 0)))
+    m_grab = int(round(float(resumen_ajuste.get("monto_grabado") or 0)))
+    m_dif = int(round(float(resumen_ajuste.get("diferencia_total") or (m_plan - m_grab))))
+    anuls = resumen_ajuste.get("anulaciones_ajustadas") or []
+    creds = resumen_ajuste.get("creditos_ajustados") or []
+
+    print("\n" + "=" * 78)
+    print(f"  PAUSA PREVIA A VERIFICACIÓN — NOTA SIAF N.° {nro_nota} (ESTADO: PENDIENTE)")
+    print("=" * 78)
+    print(f"  Requerimiento : {req_code} | Rubro: {rubro_cod}")
+    print(f"  Motivo        : {motivo}")
+    print("-" * 78)
+    print(
+        f"  RESUMEN       : Planificado = S/ {m_plan:,} | "
+        f"Grabado = S/ {m_grab:,} | Diferencia faltante = S/ {m_dif:,}"
+    )
+
+    print("\n  [DIFERENCIA HALLADA EN ANULACIÓN]")
+    print("  Meta | Clasificador | Planificado | Disponible SIAF | Aplicado | Diferencia")
+    print("  " + "-" * 74)
+    for item in anuls:
+        alerta_txt = " [Alerta SIAF]" if item.get("disparo_alerta_siaf") else ""
+        print(
+            f"  {item.get('sec_func', '')} | {item.get('clasificador_cod', '')} | "
+            f"S/ {int(item.get('planificado', 0)):,} | "
+            f"S/ {float(item.get('disponible_siaf', 0)):,.2f} | "
+            f"S/ {int(item.get('aplicado', 0)):,} | "
+            f"S/ {int(item.get('diferencia', 0)):,}{alerta_txt}"
+        )
+
+    print("\n  [AJUSTE APLICADO EN CRÉDITO]")
+    print("  Meta | Clasificador | Planificado | Grabado | Reducción")
+    print("  " + "-" * 74)
+    for item in creds:
+        print(
+            f"  {item.get('sec_func', '')} | {item.get('clasificador_cod', '')} | "
+            f"S/ {int(item.get('planificado', 0)):,} | "
+            f"S/ {int(item.get('aplicado', 0)):,} | "
+            f"S/ {int(item.get('reduccion', 0)):,}"
+        )
+    print("=" * 78)
+
+    resp = input(
+        "  ¿Desea continuar (Verificar, Aprobar y Priorización PCA)? [s/N]: "
+    ).strip().lower()
+    return resp in ("s", "si", "sí", "y", "yes")
+
+
 def ejecutar_etapa2_nota_modificacion(
     page: Page,
     nota: Dict[str, Any],
     selectores: Dict[str, Any],
     dry_run: bool = False,
+    confirmar_continuar_ajuste: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    on_resumen_ajuste: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """
-    Etapa 2: Nota de Modificación Presupuestal (notaModificacionUE) + Verificación obligatoria.
+    Etapa 2: Nota de Modificación Presupuestal (notaModificacionUE) + Verificación.
+      - Digitación entera estricta en #gridGasto (limpiando el '0' inicial).
+      - Anulaciones primero verificando Marco Disponible real en SIAF y ajustando al tope entero
+        cuando el saldo sea menor (o ante alerta de saldo insuficiente).
+      - Créditos después recalculando el faltante en orden inverso (últimas partidas primero).
+      - Si hubo ajuste de saldo, graba en PENDIENTE, captura nro_nota_siaf y solicita
+        confirmación al operador ANTES de ejecutar el check de Verificación.
     Retorna (nro_nota_siaf, detalle_etapa2).
     """
     cfg = selectores["etapa2_nota_modificacion"]
@@ -1570,6 +2572,7 @@ def ejecutar_etapa2_nota_modificacion(
     tipo_mod = str(nota.get("tipo_modificacion") or "003").strip()
     rubro_cod = str(nota.get("rubro_cod") or "").strip()
     justificacion = str(nota.get("justificacion") or "").strip().upper()
+    req_code = str(nota.get("numero_requerimiento") or nota.get("requerimiento_id") or "S/N").strip()
     detalle = nota.get("detalle_gasto") or []
 
     print(
@@ -1609,13 +2612,196 @@ def ejecutar_etapa2_nota_modificacion(
         if used_fb:
             fallbacks_ejecutados.append(f"{sf}:{clasif}")
 
-    # Ingresar montos de anulación y crédito en #gridGasto
-    partidas_llenadas: List[Dict[str, Any]] = []
-    for linea in detalle:
+    # =========================================================================
+    # FASE 1 EN #gridGasto: PROCESAR PRIMERO TODAS LAS ANULACIONES (anulacion > 0)
+    # =========================================================================
+    hubo_ajuste_saldo = False
+    anulaciones_ajustadas: List[Dict[str, Any]] = []
+    anulaciones_reales_por_idx: Dict[int, int] = {}
+    total_anulado_planeado = 0
+    total_anulado_real = 0
+
+    for idx_l, linea in enumerate(detalle):
+        anulacion_plan = int(round(float(linea.get("anulacion") or 0)))
+        if anulacion_plan <= 0:
+            continue
+        total_anulado_planeado += anulacion_plan
         sf = str(linea.get("sec_func") or "").strip().zfill(4)
         clasif = str(linea.get("clasificador_cod") or "").strip()
-        anulacion = float(linea.get("anulacion") or 0)
-        credito = float(linea.get("credito") or 0)
+
+        fila_gasto = buscar_fila_jqgrid(
+            page,
+            cfg["grid_gasto"],
+            clasificador_cod=clasif,
+            sec_func=sf,
+        )
+        if fila_gasto is None:
+            if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
+                anulaciones_reales_por_idx[idx_l] = anulacion_plan
+                total_anulado_real += anulacion_plan
+                continue
+            raise RuntimeError(
+                f"[Etapa 2] No se ubicó la fila de anulación Meta {sf} / {clasif} en {cfg['grid_gasto']}."
+            )
+
+        marco_disp = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+        max_disp = max(0, int(math.floor(marco_disp))) if marco_disp is not None else None
+        disparo_alerta = False
+        aplicado = anulacion_plan
+
+        if max_disp is not None and anulacion_plan > max_disp:
+            hubo_ajuste_saldo = True
+            aplicado = max_disp
+            print(
+                f"  [AJUSTE SALDO][Etapa 2] Meta {sf} / {clasif}: "
+                f"Planificado={anulacion_plan} > Marco Disponible SIAF={marco_disp:.2f} "
+                f"(tope entero={max_disp}). Digitando {aplicado}."
+            )
+            _digitar_entero_grid_gasto(
+                page,
+                fila_gasto,
+                cfg["input_anulacion"],
+                aplicado,
+                etiqueta=f"Etapa 2 Anulación ajustada {sf}/{clasif}",
+            )
+            alerta = _inspeccionar_dialogo_alerta_etapa2(page)
+            if alerta:
+                if _es_alerta_marco_disponible(alerta):
+                    disparo_alerta = True
+                    _cerrar_alerta_aceptar_etapa2(page, selectores)
+                    marco_disp_re = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+                    if marco_disp_re is not None:
+                        marco_disp = marco_disp_re
+                        aplicado = max(0, int(math.floor(marco_disp_re)))
+                    _digitar_entero_grid_gasto(
+                        page,
+                        fila_gasto,
+                        cfg["input_anulacion"],
+                        aplicado,
+                        etiqueta=f"Etapa 2 Reintento Anulación {sf}/{clasif}",
+                    )
+                    alerta2 = _inspeccionar_dialogo_alerta_etapa2(page)
+                    if alerta2:
+                        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta2)
+                else:
+                    _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta)
+
+            anulaciones_ajustadas.append(
+                {
+                    "sec_func": sf,
+                    "clasificador_cod": clasif,
+                    "planificado": anulacion_plan,
+                    "disponible_siaf": round(float(marco_disp or 0.0), 2),
+                    "aplicado": aplicado,
+                    "diferencia": anulacion_plan - aplicado,
+                    "disparo_alerta_siaf": disparo_alerta,
+                }
+            )
+        else:
+            _digitar_entero_grid_gasto(
+                page,
+                fila_gasto,
+                cfg["input_anulacion"],
+                anulacion_plan,
+                etiqueta=f"Etapa 2 Anulación {sf}/{clasif}",
+            )
+            alerta = _inspeccionar_dialogo_alerta_etapa2(page)
+            if alerta:
+                if _es_alerta_marco_disponible(alerta):
+                    disparo_alerta = True
+                    hubo_ajuste_saldo = True
+                    print(
+                        f"  [ALERTA SIAF][Etapa 2] {alerta.get('body', '')} "
+                        f"en Meta {sf} / {clasif}. Cerrando diálogo y ajustando a Marco Disponible..."
+                    )
+                    _cerrar_alerta_aceptar_etapa2(page, selectores)
+                    marco_disp_re = _leer_marco_disponible_fila_grid_gasto(page, cfg["grid_gasto"], fila_gasto)
+                    if marco_disp_re is not None:
+                        marco_disp = marco_disp_re
+                    disp_num = float(marco_disp) if marco_disp is not None else 0.0
+                    aplicado = max(0, int(math.floor(disp_num)))
+                    _digitar_entero_grid_gasto(
+                        page,
+                        fila_gasto,
+                        cfg["input_anulacion"],
+                        aplicado,
+                        etiqueta=f"Etapa 2 Anulación post-alerta {sf}/{clasif}",
+                    )
+                    alerta2 = _inspeccionar_dialogo_alerta_etapa2(page)
+                    if alerta2:
+                        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación post-alerta", alerta2)
+                    anulaciones_ajustadas.append(
+                        {
+                            "sec_func": sf,
+                            "clasificador_cod": clasif,
+                            "planificado": anulacion_plan,
+                            "disponible_siaf": round(disp_num, 2),
+                            "aplicado": aplicado,
+                            "diferencia": anulacion_plan - aplicado,
+                            "disparo_alerta_siaf": True,
+                        }
+                    )
+                else:
+                    _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Anulación", alerta)
+
+        anulaciones_reales_por_idx[idx_l] = aplicado
+        total_anulado_real += aplicado
+
+    if total_anulado_planeado > 0 and total_anulado_real <= 0:
+        raise RuntimeError(
+            f"[Etapa 2] Sin saldo disponible en SIAF para anular en {req_code} (Rubro {rubro_cod}): "
+            f"total_anulado_real=0 de S/ {total_anulado_planeado} planificados."
+        )
+
+    # =========================================================================
+    # FASE 2 EN #gridGasto: RECALCULAR CRÉDITOS (DESDE ÚLTIMAS PARTIDAS) Y DIGITAR
+    # =========================================================================
+    creditos_indices = [
+        idx_l
+        for idx_l, linea in enumerate(detalle)
+        if int(round(float(linea.get("credito") or 0))) > 0
+    ]
+    total_credito_planeado = sum(
+        int(round(float(detalle[i].get("credito") or 0))) for i in creditos_indices
+    )
+    creditos_reales_por_idx: Dict[int, int] = {
+        i: int(round(float(detalle[i].get("credito") or 0))) for i in creditos_indices
+    }
+    creditos_ajustados: List[Dict[str, Any]] = []
+
+    faltante = total_credito_planeado - total_anulado_real
+    if faltante > 0:
+        restante = faltante
+        for idx_c in reversed(creditos_indices):
+            if restante <= 0:
+                break
+            plan_c = creditos_reales_por_idx[idx_c]
+            reduccion = min(plan_c, restante)
+            aplicado_c = plan_c - reduccion
+            creditos_reales_por_idx[idx_c] = aplicado_c
+            restante -= reduccion
+
+            sf_c = str(detalle[idx_c].get("sec_func") or "").strip().zfill(4)
+            clasif_c = str(detalle[idx_c].get("clasificador_cod") or "").strip()
+            creditos_ajustados.append(
+                {
+                    "sec_func": sf_c,
+                    "clasificador_cod": clasif_c,
+                    "planificado": plan_c,
+                    "aplicado": aplicado_c,
+                    "reduccion": reduccion,
+                }
+            )
+            print(
+                f"  [AJUSTE CRÉDITO][Etapa 2] Meta {sf_c} / {clasif_c}: "
+                f"Planificado={plan_c} -> Grabado={aplicado_c} (Reducción={reduccion})."
+            )
+
+    for idx_c in creditos_indices:
+        linea = detalle[idx_c]
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        monto_c = creditos_reales_por_idx[idx_c]
 
         fila_gasto = buscar_fila_jqgrid(
             page,
@@ -1627,34 +2813,58 @@ def ejecutar_etapa2_nota_modificacion(
             if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
                 continue
             raise RuntimeError(
-                f"[Etapa 2] No se ubicó la fila Meta {sf} / {clasif} en {cfg['grid_gasto']}."
+                f"[Etapa 2] No se ubicó la fila de crédito Meta {sf} / {clasif} en {cfg['grid_gasto']}."
             )
 
-        if anulacion > 0:
-            inp_a = fila_gasto.locator(cfg["input_anulacion"]).first
-            inp_a.scroll_into_view_if_needed(timeout=3000)
-            inp_a.fill(str(int(round(anulacion))))
-            inp_a.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        _digitar_entero_grid_gasto(
+            page,
+            fila_gasto,
+            cfg["input_credito"],
+            monto_c,
+            etiqueta=f"Etapa 2 Crédito {sf}/{clasif}",
+        )
+        alerta_c = _inspeccionar_dialogo_alerta_etapa2(page)
+        if alerta_c:
+            _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Crédito", alerta_c)
 
-        if credito > 0:
-            inp_c = fila_gasto.locator(cfg["input_credito"]).first
-            inp_c.scroll_into_view_if_needed(timeout=3000)
-            inp_c.fill(str(int(round(credito))))
-            inp_c.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+    # Verificar cuadre exacto: sum(anulaciones_reales) == sum(creditos_reales) == total_anulado_real
+    suma_anulaciones_reales = sum(anulaciones_reales_por_idx.values())
+    suma_creditos_reales = sum(creditos_reales_por_idx.values())
+    if suma_anulaciones_reales != suma_creditos_reales or suma_anulaciones_reales != total_anulado_real:
+        raise RuntimeError(
+            f"[Etapa 2] Descuadre en #gridGasto: Anulaciones={suma_anulaciones_reales}, "
+            f"Créditos={suma_creditos_reales}, Total Anulado Real={total_anulado_real}."
+        )
 
+    partidas_llenadas: List[Dict[str, Any]] = []
+    detalle_gasto_ajustado: List[Dict[str, Any]] = []
+    for idx_l, linea in enumerate(detalle):
+        sf = str(linea.get("sec_func") or "").strip().zfill(4)
+        clasif = str(linea.get("clasificador_cod") or "").strip()
+        a_real = anulaciones_reales_por_idx.get(idx_l, 0)
+        c_real = creditos_reales_por_idx.get(idx_l, 0)
         partidas_llenadas.append(
             {
                 "sec_func": sf,
                 "clasificador_cod": clasif,
-                "anulacion": int(round(anulacion)),
-                "credito": int(round(credito)),
+                "anulacion": a_real,
+                "credito": c_real,
             }
         )
+        if a_real > 0 or c_real > 0:
+            nueva_linea = dict(linea)
+            nueva_linea["anulacion"] = a_real
+            nueva_linea["credito"] = c_real
+            detalle_gasto_ajustado.append(nueva_linea)
 
     if dry_run:
         print("\n  [DRY-RUN][Etapa 2] Formulario y grilla #gridGasto validados correctamente:")
         print(f"    Cabecera: Año={anio} | Entidad={entidad} | Tipo={tipo_mod} | Rubro={rubro_cod} | Mes={mes} | Fecha={fecha}")
         print(f"    Justificación: {justificacion}")
+        print(
+            f"    Totales: Planificado={total_anulado_planeado} | Real={total_anulado_real} "
+            f"| Ajuste saldo={'SI' if hubo_ajuste_saldo else 'NO'}"
+        )
         for p_item in partidas_llenadas:
             print(
                 f"    - Meta {p_item['sec_func']} | {p_item['clasificador_cod']} | "
@@ -1663,18 +2873,34 @@ def ejecutar_etapa2_nota_modificacion(
         print("  [DRY-RUN][Etapa 2] Detenido justo antes de #btnGuardarNotaModificatoria (Grabar) y Verificación.\n")
         return "", {
             "dry_run": True,
+            "hubo_ajuste_saldo": hubo_ajuste_saldo,
+            "anulaciones_ajustadas": anulaciones_ajustadas,
+            "creditos_ajustados": creditos_ajustados,
             "partidas_llenadas": partidas_llenadas,
             "fallbacks_etapa1": fallbacks_ejecutados,
         }
 
-    # Modo normal: Grabar nota y confirmar diálogos visibles
+    # Modo normal: Grabar nota en estado PENDIENTE y confirmar diálogos visibles
+    alerta_pre = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_pre and _es_alerta_error_etapa2(alerta_pre):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Pre-Grabado", alerta_pre)
+
     page.locator(cfg["btn_grabar_nota"]).first.click(timeout=10000)
+    page.wait_for_timeout(350)
+    alerta_post_save = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_post_save and _es_alerta_error_etapa2(alerta_post_save):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Al Grabar", alerta_post_save)
+
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    page.wait_for_timeout(300)
+    alerta_post_ok = _inspeccionar_dialogo_alerta_etapa2(page)
+    if alerta_post_ok and _es_alerta_error_etapa2(alerta_post_ok):
+        _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Confirmación Grabar", alerta_post_ok)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=False, selectores=selectores)
     esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
 
-    # Paso obligatorio de Verificación en la pantalla principal
-    print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE) para Verificación...")
+    # Ubicar nota recién creada en estado PENDIENTE y capturar N° Nota ANTES del check de Verificación
+    print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE)...")
     seleccionar_combo_siaf(page, cfg["mes_filtro"], mes, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["tipo_filtro"], tipo_mod, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["estado_filtro"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
@@ -1692,6 +2918,62 @@ def ejecutar_etapa2_nota_modificacion(
     if not nro_nota:
         raise RuntimeError(
             f"[Etapa 2] No se pudo extraer el N° Nota de la fila en #gridNotaModificatoria: {texto_fila}"
+        )
+
+    resumen_ajuste: Optional[Dict[str, Any]] = None
+    continuar_aprobacion: Optional[bool] = None
+
+    if hubo_ajuste_saldo:
+        resumen_ajuste = {
+            "nro_nota_siaf": nro_nota,
+            "numero_requerimiento": req_code,
+            "rubro_cod": rubro_cod,
+            "motivo": (
+                "Se detuvo antes de la Verificación porque SIAF presentó un Marco Disponible "
+                "menor al planificado (o disparó la alerta de saldo insuficiente) al registrar la anulación."
+            ),
+            "monto_planificado": total_anulado_planeado,
+            "monto_grabado": total_anulado_real,
+            "diferencia_total": total_anulado_planeado - total_anulado_real,
+            "anulaciones_ajustadas": anulaciones_ajustadas,
+            "creditos_ajustados": creditos_ajustados,
+        }
+        print(
+            f"  [PAUSA][Etapa 2] Nota N° {nro_nota} grabada en PENDIENTE con ajuste de saldo "
+            f"(Planificado={total_anulado_planeado}, Grabado={total_anulado_real}, "
+            f"Diferencia={total_anulado_planeado - total_anulado_real}). Esperando confirmación del operador..."
+        )
+        if on_resumen_ajuste is not None:
+            try:
+                on_resumen_ajuste(resumen_ajuste)
+            except Exception as exc_cb:
+                print(f"  [AVISO][Etapa 2] No se pudo persistir resumen_ajuste previo a pausa: {exc_cb}")
+
+        cb_confirmar = confirmar_continuar_ajuste or confirmar_continuar_ajuste_cli
+        continuar_aprobacion = bool(cb_confirmar(resumen_ajuste))
+
+        if not continuar_aprobacion:
+            print(
+                f"  [DETENIDO][Etapa 2] El operador eligió dejar la Nota N° {nro_nota} en PENDIENTE "
+                "(sin Verificación, sin Etapa 3 y sin Etapa 4)."
+            )
+            return nro_nota, {
+                "dry_run": False,
+                "nro_nota_siaf": nro_nota,
+                "estado_post_etapa2": "PENDIENTE",
+                "hubo_ajuste_saldo": True,
+                "continuar_aprobacion": False,
+                "resumen_ajuste": resumen_ajuste,
+                "partidas_llenadas": partidas_llenadas,
+                "fallbacks_etapa1": fallbacks_ejecutados,
+            }
+
+        # El operador decidió continuar: actualizar detalle_gasto y monto_total en memoria para Etapa 4 (PCA)
+        nota["detalle_gasto"] = detalle_gasto_ajustado
+        nota["monto_total"] = total_anulado_real
+        print(
+            f"  [OK][Etapa 2] Operador confirmó continuar con monto grabado S/ {total_anulado_real:,}. "
+            "Actualizando detalle en memoria y ejecutando Verificación..."
         )
 
     print(f"  [OK][Etapa 2] Nota creada con N° {nro_nota}. Ejecutando Verificación obligatoria...")
@@ -1721,13 +3003,19 @@ def ejecutar_etapa2_nota_modificacion(
         )
 
     print(f"  [OK][Etapa 2] Nota N° {nro_nota} verificada correctamente (VERIFICADO).")
-    return nro_nota, {
+    resultado_e2: Dict[str, Any] = {
         "dry_run": False,
         "nro_nota_siaf": nro_nota,
         "estado_post_etapa2": "VERIFICADO",
+        "hubo_ajuste_saldo": hubo_ajuste_saldo,
         "partidas_llenadas": partidas_llenadas,
         "fallbacks_etapa1": fallbacks_ejecutados,
     }
+    if resumen_ajuste is not None:
+        resultado_e2["resumen_ajuste"] = resumen_ajuste
+    if continuar_aprobacion is not None:
+        resultado_e2["continuar_aprobacion"] = continuar_aprobacion
+    return nro_nota, resultado_e2
 
 
 def _ubicar_nota_reciente_en_grid(
@@ -1892,6 +3180,347 @@ def _inferir_generica_nota(nota: Dict[str, Any]) -> str:
     return "2.3"
 
 
+def _formatear_monto_pca(valor: float) -> str:
+    """Formatea un monto numérico positivo para los inputs de #gridNotaPca."""
+    val = abs(float(valor or 0.0))
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}"
+
+
+def _verificar_alerta_error_siaf_etapa4(
+    page: Page,
+    contexto: str = "Etapa 4",
+    solo_error_explicito: bool = False,
+) -> None:
+    """
+    Detecta de inmediato cualquier diálogo visible div.ui-dialog:visible de Error o
+    validación de SIAF (excluyendo el modal principal que contiene #gridNotaPca /
+    #gridInformacionReferencia) y lanza RuntimeError con el mensaje exacto para
+    evitar timeouts innecesarios por .ui-widget-overlay.
+    """
+    try:
+        alerta = page.evaluate(
+            """(soloErrorExplicito) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                        return false;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+
+                const dlgs = Array.from(document.querySelectorAll('div.ui-dialog')).filter(isVisible);
+                for (let i = dlgs.length - 1; i >= 0; i--) {
+                    const dlg = dlgs[i];
+                    // Ignorar el modal contenedor de Priorización PCA
+                    if (dlg.querySelector('#gridNotaPca, #gridInformacionReferencia, #btnGuardar')) {
+                        continue;
+                    }
+                    const titleEl = dlg.querySelector('.ui-dialog-title');
+                    const contentEl = dlg.querySelector('.ui-dialog-content');
+                    const title = String(titleEl ? (titleEl.innerText || titleEl.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+                    const body = String(contentEl ? (contentEl.innerText || contentEl.textContent || '') : (dlg.innerText || '')).replace(/\\s+/g, ' ').trim();
+                    const titleNorm = title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                    const bodyNorm = body.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+
+                    const isErrorTitle = /(error|alerta|advertencia|validac|aviso|atencion)/.test(titleNorm);
+                    const isErrorBody = /(mayor al saldo|marco presupuestal|priorizacion total|no puede|excede|insuficiente|invalido|supera|negativo|obligatorio|error|debe ser|no cuenta con saldo|saldo insuficiente)/.test(bodyNorm);
+
+                    if (isErrorTitle || isErrorBody || (!soloErrorExplicito && (title || body))) {
+                        return { title: title || 'Alerta SIAF', body: body || title || 'Error de validación en SIAF.' };
+                    }
+                }
+                return null;
+            }""",
+            solo_error_explicito,
+        )
+    except Exception:
+        return
+
+    if alerta:
+        titulo = str(alerta.get("title") or "Error").strip()
+        mensaje = str(alerta.get("body") or "").strip()
+        detalle_msg = f"{titulo}: {mensaje}" if mensaje and mensaje.lower() != titulo.lower() else (mensaje or titulo)
+        print(f"  [ERROR][{contexto}] Diálogo de validación SIAF detectado: {detalle_msg}")
+        raise RuntimeError(f"[{contexto}] SIAF rechazó la operación — {detalle_msg}")
+
+
+def _inspeccionar_filas_grid_nota_pca(
+    page: Page,
+    grid_selector: str,
+) -> Dict[str, Any]:
+    """
+    Inspecciona #gridNotaPca usando los encabezados th[id] / aria-describedby de
+    #gbox_gridNotaPca para ubicar dinámicamente la columna 'PIM - Priorizado' y leer
+    todas las filas con sus valores numéricos reales (incluyendo negativos).
+    """
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+
+    return page.evaluate(
+        """({ gridSelector, gboxSel }) => {
+            const normText = (s) =>
+                String(s || '')
+                    .normalize('NFD')
+                    .replace(/[\\u0300-\\u036f]/g, '')
+                    .replace(/\\s+/g, ' ')
+                    .trim()
+                    .toLowerCase();
+
+            const onlyDigits = (s) => String(s || '').replace(/[^0-9]/g, '');
+
+            const parseSiafNumber = (raw) => {
+                let s = String(raw || '').trim();
+                if (!s) return null;
+                let neg = false;
+                if (s.startsWith('(') && s.endsWith(')')) {
+                    neg = true;
+                    s = s.slice(1, -1).trim();
+                }
+                s = s.replace(/[\\u2212\\u2013\\u2014]/g, '-');
+                s = s.replace(/S\\//gi, '').replace(/[\\s\\u00A0]/g, '');
+                if (s.startsWith('-')) {
+                    neg = true;
+                    s = s.slice(1);
+                } else if (s.endsWith('-')) {
+                    neg = true;
+                    s = s.slice(0, -1);
+                }
+                if (!s || !/[0-9]/.test(s)) return null;
+
+                const hasComma = s.includes(',');
+                const hasDot = s.includes('.');
+                if (hasComma && hasDot) {
+                    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+                        s = s.replace(/\\./g, '').replace(',', '.');
+                    } else {
+                        s = s.replace(/,/g, '');
+                    }
+                } else if (hasComma) {
+                    const parts = s.split(',');
+                    if (parts.length === 2 && parts[1].length <= 2) {
+                        s = parts[0] + '.' + parts[1];
+                    } else {
+                        s = s.replace(/,/g, '');
+                    }
+                }
+                const num = parseFloat(s);
+                if (!Number.isFinite(num)) return null;
+                return neg ? -Math.abs(num) : num;
+            };
+
+            const table = document.querySelector(gridSelector);
+            if (!table) {
+                return { pimColHeader: '', pimColId: '', pimColIdx: -1, rows: [] };
+            }
+
+            // 1) Ubicar dinámicamente la columna 'PIM - Priorizado' mediante th[id] en #gbox_gridNotaPca
+            let pimColId = '';
+            let pimColHeader = '';
+            let pimColIdx = -1;
+            let clasifColId = '';
+            let clasifColIdx = -1;
+
+            const gbox = document.querySelector(gboxSel);
+            const ths = gbox
+                ? Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th[id], .ui-jqgrid-htable thead th'))
+                : [];
+
+            // Deduplicar manteniendo orden del DOM
+            const seenTh = new Set();
+            const uniqueThs = [];
+            for (const th of ths) {
+                if (!seenTh.has(th)) {
+                    seenTh.add(th);
+                    uniqueThs.push(th);
+                }
+            }
+
+            for (let i = 0; i < uniqueThs.length; i++) {
+                const th = uniqueThs[i];
+                const txtNorm = normText(th.textContent || '');
+                const idRaw = String(th.id || '');
+                const idLow = idRaw.toLowerCase();
+
+                const isPimPriorizadoText =
+                    (txtNorm.includes('pim') && (txtNorm.includes('prioriz') || txtNorm.includes('saldo'))) ||
+                    /pim\\s*[-\\u2212]\\s*prioriz/.test(txtNorm);
+                const isPimPriorizadoId =
+                    (idLow.includes('pim') && idLow.includes('prioriz')) ||
+                    idLow.includes('saldopim') ||
+                    idLow.includes('saldo_pim') ||
+                    idLow.includes('diferencia') ||
+                    idLow.includes('saldomarco');
+
+                if (pimColIdx < 0 && (isPimPriorizadoText || isPimPriorizadoId)) {
+                    pimColId = idRaw;
+                    pimColHeader = String(th.textContent || '').replace(/\\s+/g, ' ').trim();
+                    pimColIdx = i;
+                }
+
+                if (
+                    clasifColIdx < 0 &&
+                    (txtNorm.includes('clasif') || txtNorm.includes('especif') || idLow.includes('clasif') || idLow.includes('especif'))
+                ) {
+                    clasifColId = idRaw;
+                    clasifColIdx = i;
+                }
+            }
+
+            let trs = Array.from(table.querySelectorAll('tr.jqgrow'));
+            if (trs.length === 0) {
+                trs = Array.from(table.querySelectorAll('tbody tr:not(.jqgfirstrow)'));
+            }
+
+            const rows = [];
+            for (let rIdx = 0; rIdx < trs.length; rIdx++) {
+                const tr = trs[rIdx];
+                const tds = Array.from(tr.querySelectorAll('td'));
+                let pimCell = null;
+
+                // Prioridad 1: coincidencia exacta por aria-describedby === th.id
+                if (pimColId) {
+                    pimCell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === pimColId) || null;
+                }
+                // Prioridad 2: aria-describedby con patrones de PIM - Priorizado
+                if (!pimCell) {
+                    pimCell =
+                        tds.find((td) => {
+                            const desc = String(td.getAttribute('aria-describedby') || '').toLowerCase();
+                            return (
+                                (desc.includes('pim') && desc.includes('prioriz')) ||
+                                desc.includes('saldopim') ||
+                                desc.includes('saldo_pim') ||
+                                desc.includes('diferencia') ||
+                                desc.includes('saldomarco')
+                            );
+                        }) || null;
+                }
+                // Prioridad 3: índice del th detectado dinámicamente
+                if (!pimCell && pimColIdx >= 0 && pimColIdx < tds.length) {
+                    pimCell = tds[pimColIdx];
+                }
+
+                const pimRaw = pimCell ? String(pimCell.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                const pimVal = parseSiafNumber(pimRaw);
+
+                let clasifCell = null;
+                if (clasifColId) {
+                    clasifCell = tds.find((td) => String(td.getAttribute('aria-describedby') || '') === clasifColId) || null;
+                }
+                if (!clasifCell && clasifColIdx >= 0 && clasifColIdx < tds.length) {
+                    clasifCell = tds[clasifColIdx];
+                }
+
+                const rowText = String(tr.innerText || tr.textContent || '').replace(/\\s+/g, ' ').trim();
+                const clasifText = clasifCell
+                    ? String(clasifCell.textContent || '').replace(/\\s+/g, ' ').trim()
+                    : rowText;
+
+                const inpDism = tr.querySelector("input[name='disminucion']");
+                const inpInc = tr.querySelector("input[name='incremento']");
+
+                rows.push({
+                    rowIndex: rIdx,
+                    rowId: String(tr.id || ''),
+                    rowText: rowText.slice(0, 180),
+                    clasifText: clasifText.slice(0, 120),
+                    clasifDigits: onlyDigits(clasifText) || onlyDigits(rowText),
+                    rowDigits: onlyDigits(rowText),
+                    pimRaw,
+                    pimVal,
+                    hasDisminucion: Boolean(inpDism),
+                    hasIncremento: Boolean(inpInc),
+                    disminucionVal: inpDism ? String(inpDism.value || '').trim() : '',
+                    incrementoVal: inpInc ? String(inpInc.value || '').trim() : '',
+                });
+            }
+
+            return { pimColHeader, pimColId, pimColIdx, rows };
+        }""",
+        {"gridSelector": grid_selector, "gboxSel": gbox_sel},
+    )
+
+
+def _localizar_fila_grid_nota_pca(
+    page: Page,
+    grid_selector: str,
+    row_id: str,
+    row_index: int,
+) -> Locator:
+    """Ubica de forma estable una fila de #gridNotaPca por tr[id] o por índice."""
+    if row_id:
+        safe_id = row_id.replace("\\", "\\\\").replace("'", "\\'")
+        loc = page.locator(f"{grid_selector} tr[id='{safe_id}']").first
+        if loc.count() > 0:
+            return loc
+    return obtener_filas_jqgrid(page, grid_selector).nth(row_index)
+
+
+def _ingresar_monto_grid_pca(
+    page: Page,
+    fila_loc: Locator,
+    input_selector: str,
+    monto_str: str,
+    etiqueta: str,
+) -> None:
+    """
+    Ingresa un monto en input[name='disminucion'] o input[name='incremento'], dispara
+    Tab/blur para que SIAF recalcule totales y saldos PCA, y verifica inmediatamente
+    si apareció una alerta/error modal de SIAF.
+    """
+    inp = fila_loc.locator(input_selector).first
+    inp.scroll_into_view_if_needed(timeout=3000)
+    inp.click(timeout=5000)
+    inp.fill(monto_str)
+    try:
+        inp.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
+        )
+    except Exception:
+        pass
+
+    try:
+        inp.press("Tab", timeout=3000)
+    except Exception:
+        try:
+            inp.evaluate("el => el.blur()")
+        except Exception:
+            pass
+
+    try:
+        inp.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                if (window.jQuery) {
+                    window.jQuery(el).trigger('change').trigger('blur');
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+    # Esperar breve recálculo de totales / AJAX en SIAF
+    page.wait_for_timeout(300)
+    try:
+        page.wait_for_function(
+            "() => !window.jQuery || window.jQuery.active === 0",
+            timeout=3000,
+        )
+    except Exception:
+        pass
+    page.wait_for_timeout(150)
+
+    # Detección inmediata de alertas SIAF tras ingresar el monto
+    _verificar_alerta_error_siaf_etapa4(page, contexto=etiqueta, solo_error_explicito=False)
+
+
 def ejecutar_etapa4_priorizacion_pca(
     page: Page,
     nota: Dict[str, Any],
@@ -1900,6 +3529,10 @@ def ejecutar_etapa4_priorizacion_pca(
 ) -> Dict[str, Any]:
     """
     Etapa 4: Priorización de PCA (priorizacionPCA) + Aprobación PCA obligatoria.
+    Orden estricto en #gridNotaPca para evitar 'Priorización total es mayor al saldo del marco presupuestal':
+      - Fase 1: Registrar primero TODOS los valores negativos (< 0) de 'PIM - Priorizado' en Disminución
+                (y cualquier disminución adicional de la nota que aún no figure como negativa).
+      - Fase 2: Registrar después los Incrementos correspondientes a los créditos de la nota.
     """
     cfg = selectores["etapa4_priorizacion_pca"]
     anio = str(nota.get("anio") or datetime.datetime.now().year)
@@ -1962,53 +3595,187 @@ def ejecutar_etapa4_priorizacion_pca(
         acc["incremento"] += float(linea.get("credito") or 0)
         acc["disminucion"] += float(linea.get("anulacion") or 0)
 
+    # ------------------------------------------------------------------------
+    # FASE 1 — DISMINUCIONES PRIMERO (todos los negativos de 'PIM - Priorizado')
+    # ------------------------------------------------------------------------
+    inspeccion_f1 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
+    pim_header = inspeccion_f1.get("pimColHeader") or inspeccion_f1.get("pimColId") or "(no detectada)"
+    filas_pca_f1 = inspeccion_f1.get("rows") or []
+    print(
+        f"  [Etapa 4][Fase 1] Columna 'PIM - Priorizado' detectada: '{pim_header}' "
+        f"(id='{inspeccion_f1.get('pimColId') or ''}', filas={len(filas_pca_f1)})."
+    )
+
     pca_llenadas: List[Dict[str, Any]] = []
+    rows_con_disminucion: set = set()
+    clasifs_con_disminucion: List[str] = []
+
+    # 1a) Recorrer TODAS las filas de #gridNotaPca con PIM - Priorizado < 0
+    for r_info in filas_pca_f1:
+        pim_val = r_info.get("pimVal")
+        if pim_val is None or pim_val >= 0:
+            continue
+        if not r_info.get("hasDisminucion"):
+            continue
+
+        monto_abs = abs(float(pim_val))
+        monto_str = _formatear_monto_pca(monto_abs)
+        row_key = r_info.get("rowId") or f"idx:{r_info.get('rowIndex')}"
+        clasif_label = r_info.get("clasifText") or r_info.get("rowText") or row_key
+
+        print(
+            f"  [Etapa 4][Fase 1] Negativo en PIM - Priorizado ({r_info.get('pimRaw')}) "
+            f"para '{clasif_label}' → Disminución={monto_str}"
+        )
+        fila_loc = _localizar_fila_grid_nota_pca(
+            page,
+            cfg["modal_grid_pca"],
+            str(r_info.get("rowId") or ""),
+            int(r_info.get("rowIndex") or 0),
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_loc,
+            cfg["input_disminucion"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 1 Disminución ({clasif_label})",
+        )
+        rows_con_disminucion.add(row_key)
+        clasifs_con_disminucion.append(str(r_info.get("rowDigits") or ""))
+        pca_llenadas.append(
+            {
+                "clasificador_cod": clasif_label,
+                "incremento": 0,
+                "disminucion": int(round(monto_abs)) if abs(monto_abs - round(monto_abs)) < 1e-6 else round(monto_abs, 2),
+                "origen": "PIM_PRIORIZADO_NEGATIVO",
+            }
+        )
+
+    # 1b) Disminuciones adicionales declaradas en la nota que no figuraron aún como negativas
     for norm_cod, datos in movs_por_clasif.items():
-        inc = int(round(datos["incremento"]))
-        dism = int(round(datos["disminucion"]))
-        if inc <= 0 and dism <= 0:
+        dism = float(datos.get("disminucion") or 0.0)
+        if dism <= 0:
+            continue
+        ya_aplicada = any(norm_cod in d_str for d_str in clasifs_con_disminucion if d_str)
+        if ya_aplicada:
+            print(
+                f"  [Etapa 4][Fase 1] Disminución de {datos['clasificador_cod']} ya cubierta por saldo negativo PIM - Priorizado."
+            )
             continue
 
         fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
         if fila_pca is None:
             raise RuntimeError(
-                f"[Etapa 4] No se ubicó el clasificador {datos['clasificador_cod']} en {cfg['modal_grid_pca']}."
+                f"[Etapa 4][Fase 1] No se ubicó el clasificador de disminución {datos['clasificador_cod']} "
+                f"en {cfg['modal_grid_pca']}."
+            )
+        monto_str = _formatear_monto_pca(dism)
+        print(
+            f"  [Etapa 4][Fase 1] Disminución adicional de nota para {datos['clasificador_cod']} → Disminución={monto_str}"
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_pca,
+            cfg["input_disminucion"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 1 Disminución adicional ({datos['clasificador_cod']})",
+        )
+        clasifs_con_disminucion.append(norm_cod)
+        pca_llenadas.append(
+            {
+                "clasificador_cod": datos["clasificador_cod"],
+                "incremento": 0,
+                "disminucion": int(round(dism)) if abs(dism - round(dism)) < 1e-6 else round(dism, 2),
+                "origen": "NOTA_ANULACION",
+            }
+        )
+
+    # ------------------------------------------------------------------------
+    # FASE 2 — INCREMENTOS DESPUÉS (créditos de la nota / PIM - Priorizado > 0)
+    # ------------------------------------------------------------------------
+    inspeccion_f2 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
+    filas_pca_f2 = inspeccion_f2.get("rows") or []
+
+    for norm_cod, datos in movs_por_clasif.items():
+        inc_nota = float(datos.get("incremento") or 0.0)
+        if inc_nota <= 0:
+            continue
+
+        fila_info_match = None
+        for r_info in filas_pca_f2:
+            if norm_cod in str(r_info.get("clasifDigits") or "") or norm_cod in str(r_info.get("rowDigits") or ""):
+                fila_info_match = r_info
+                break
+
+        if fila_info_match is not None:
+            fila_pca = _localizar_fila_grid_nota_pca(
+                page,
+                cfg["modal_grid_pca"],
+                str(fila_info_match.get("rowId") or ""),
+                int(fila_info_match.get("rowIndex") or 0),
+            )
+            pim_pos = fila_info_match.get("pimVal")
+        else:
+            fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
+            pim_pos = None
+
+        if fila_pca is None:
+            raise RuntimeError(
+                f"[Etapa 4][Fase 2] No se ubicó el clasificador de incremento {datos['clasificador_cod']} "
+                f"en {cfg['modal_grid_pca']}."
             )
 
-        if inc > 0:
-            inp_inc = fila_pca.locator(cfg["input_incremento"]).first
-            inp_inc.scroll_into_view_if_needed(timeout=3000)
-            inp_inc.fill(str(inc))
-            inp_inc.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        monto_inc = inc_nota
+        if pim_pos is not None and 0 < float(pim_pos) < inc_nota:
+            print(
+                f"  [AVISO][Etapa 4][Fase 2] Para {datos['clasificador_cod']}, PIM - Priorizado={pim_pos} "
+                f"es menor que crédito={inc_nota}; se ajusta Incremento a {pim_pos} para respetar el saldo de marco."
+            )
+            monto_inc = float(pim_pos)
 
-        if dism > 0:
-            inp_dism = fila_pca.locator(cfg["input_disminucion"]).first
-            inp_dism.scroll_into_view_if_needed(timeout=3000)
-            inp_dism.fill(str(dism))
-            inp_dism.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+        monto_str = _formatear_monto_pca(monto_inc)
+        print(
+            f"  [Etapa 4][Fase 2] Incremento para {datos['clasificador_cod']} "
+            f"(PIM - Priorizado={pim_pos if pim_pos is not None else 'N/D'}) → Incremento={monto_str}"
+        )
+        _ingresar_monto_grid_pca(
+            page,
+            fila_pca,
+            cfg["input_incremento"],
+            monto_str,
+            etiqueta=f"Etapa 4 Fase 2 Incremento ({datos['clasificador_cod']})",
+        )
 
         pca_llenadas.append(
             {
                 "clasificador_cod": datos["clasificador_cod"],
-                "incremento": inc,
-                "disminucion": dism,
+                "incremento": int(round(monto_inc)) if abs(monto_inc - round(monto_inc)) < 1e-6 else round(monto_inc, 2),
+                "disminucion": 0,
+                "origen": "NOTA_CREDITO",
             }
         )
+
+    # Detección inmediata de alertas SIAF antes de pulsar #btnGuardar
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Antes de Guardar", solo_error_explicito=False)
 
     if dry_run:
         print("\n  [DRY-RUN][Etapa 4] Grillas #gridInformacionReferencia y #gridNotaPca validadas:")
         print(f"    Rubro={rubro_cod} | Genérica={generica_cod}")
         for p_row in pca_llenadas:
             print(
-                f"    - {p_row['clasificador_cod']} | Incremento: {p_row['incremento']} | "
-                f"Disminución: {p_row['disminucion']}"
+                f"    - {p_row['clasificador_cod']} | Disminución: {p_row['disminucion']} | "
+                f"Incremento: {p_row['incremento']} ({p_row.get('origen', '')})"
             )
         print("  [DRY-RUN][Etapa 4] Detenido justo antes de #btnGuardar y Aprobación PCA.\n")
         return {"dry_run": True, "pca_aprobada": False, "lineas_pca": pca_llenadas}
 
-    # Modo normal: Grabar PCA + confirmar (Aceptar -> Aceptar)
+    # Modo normal: Grabar PCA + verificar alertas de error + confirmar (Aceptar -> Aceptar)
     page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
+    page.wait_for_timeout(350)
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Al Guardar", solo_error_explicito=True)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    page.wait_for_timeout(350)
+    _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Confirmación Guardar", solo_error_explicito=True)
     confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
     esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
 
@@ -2231,12 +3998,30 @@ def ejecutar_flujo_notas(
                     page, nota, selectores, forzar_etapa1=forzar_etapa1, dry_run=dry_run
                 )
 
-                # Etapa 2: Nota 003 + Verificación
+                # Etapa 2: Nota 003 (+ pausa antes de Verificación si hubo ajuste de saldo)
+                def _guardar_resumen_ajuste_cli(resumen: Dict[str, Any]) -> None:
+                    registro["nro_nota_siaf"] = str(resumen.get("nro_nota_siaf") or "")
+                    registro["resumen_ajuste"] = resumen
+                    _guardar_json_log(
+                        log_path,
+                        {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados + [registro]},
+                    )
+
                 nro_nota, info_e2 = ejecutar_etapa2_nota_modificacion(
-                    page, nota, selectores, dry_run=dry_run
+                    page,
+                    nota,
+                    selectores,
+                    dry_run=dry_run,
+                    confirmar_continuar_ajuste=confirmar_continuar_ajuste_cli,
+                    on_resumen_ajuste=_guardar_resumen_ajuste_cli,
                 )
                 registro["nro_nota_siaf"] = nro_nota
                 registro["etapa2"] = info_e2
+                registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
+                if info_e2.get("resumen_ajuste") is not None:
+                    registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
+                if "continuar_aprobacion" in info_e2:
+                    registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
 
                 if dry_run:
                     registro["etapa3"] = ejecutar_etapa3_aprobacion(
@@ -2246,6 +4031,12 @@ def ejecutar_flujo_notas(
                         page, nota, selectores, dry_run=True
                     )
                     registro["estado_siaf"] = "DRY_RUN_OK"
+                elif info_e2.get("continuar_aprobacion") is False:
+                    registro["continuar_aprobacion"] = False
+                    registro["estado_siaf"] = "REGISTRADO_SIAF"
+                    registro["api_sync"] = reportar_a_gestor_opp(
+                        api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
+                    )
                 else:
                     estado_final = "APROBADO_SIAF"
                     try:
@@ -2319,6 +4110,244 @@ def _click_primero_generico(page: Page, candidatos: List[str], timeout_ms: int =
     return False
 
 
+def descargar_reporte_siaf(
+    page: Page,
+    tipo: str = "G",
+    anio: Optional[str] = None,
+    carpeta_destino: Optional[Path] = None,
+    selectores: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Descarga automáticamente ReporteGasto.xls (tipo='G') o ReporteIngreso.xls (tipo='I')
+    desde SIAF Web -> Reportes -> Exportar Información Presupuestaria (opcion=16232).
+
+    Pasos calibrados:
+      1) Asegura módulo activo 'Presupuestal Pliego' (#rol = '187').
+      2) Navega a Exportar Información Presupuestaria vía a[href*='opcion=16232'] (o URL directa).
+      3) Selecciona #cboAnioEjecucion si se especifica (o año vigente).
+      4) Selecciona #cboTipo ('G' o 'I').
+      5) Captura la descarga con page.expect_download(timeout=120000) al pulsar #btnExport.
+      6) Guarda con timestamp y copia a *_latest.xls en datos/reportes_siaf/marco_presupuestal/.
+    """
+    tipo_norm = str(tipo or "G").strip().upper()
+    if tipo_norm not in ("G", "I"):
+        raise ValueError(f"Tipo de reporte SIAF inválido: '{tipo}'. Usa 'G' (Gasto) o 'I' (Ingreso).")
+
+    anio_str = str(anio or datetime.datetime.now().year).strip()
+    sel_cfg = selectores if selectores is not None else cargar_selectores()
+    exp_cfg = sel_cfg.get("exportar_informacion_presupuestaria") or {}
+    mod_cfg = sel_cfg.get("modulo") or {}
+
+    menu_href_sel = str(exp_cfg.get("menu_href") or "a[href*='opcion=16232']")
+    menu_texto = str(exp_cfg.get("menu_texto") or "Exportar Información Presupuestaria")
+    url_parcial = str(
+        exp_cfg.get("url_parcial") or "privado/reportes/certificacion/informacionPresupuestaria"
+    ).lstrip("/")
+    cbo_anio_sel = str(exp_cfg.get("cbo_anio") or "#cboAnioEjecucion")
+    cbo_tipo_sel = str(exp_cfg.get("cbo_tipo") or "#cboTipo")
+    btn_export_sel = str(exp_cfg.get("btn_exportar") or "#btnExport")
+    sel_rol = str(mod_cfg.get("select_rol") or "#rol")
+    rol_obj = str(mod_cfg.get("rol_objetivo") or "Presupuestal Pliego")
+    acord_rep_sel = str(mod_cfg.get("acordeon_reportes") or "#ui-accordion-accordion-header-2")
+    url_directa = f"{SIAF_ORIGIN}/siafadmapp/{url_parcial}"
+
+    etiqueta_tipo = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+    print(
+        f"\n  [Reportes SIAF] Descargando {etiqueta_tipo} (tipo={tipo_norm}, año={anio_str}) "
+        "desde Exportar Información Presupuestaria..."
+    )
+
+    # Cerrar cualquier modal jQuery UI residual
+    try:
+        if page.locator("div.ui-widget-overlay:visible").count() > 0:
+            cerrar_modales_jquery_visibles(page, timeout_ms=4000)
+    except Exception:
+        pass
+
+    # 1) Asegurar módulo activo 'Presupuestal Pliego' (#rol = '187')
+    if page.locator(sel_rol).count() == 0:
+        url_base = str(sel_cfg.get("url_base") or f"{SIAF_ORIGIN}/siafadmapp/privado/menu").strip()
+        if url_base:
+            page.goto(url_base, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=10000)
+
+    if page.locator(sel_rol).count() > 0:
+        seleccionar_combo_siaf(
+            page,
+            sel_rol,
+            "187",
+            candidatos_extra=[rol_obj],
+            timeout_ms=8000,
+            obligatorio=False,
+        )
+    asegurar_modulo_pliego(page, sel_cfg)
+
+    # 2) Navegar a Reportes -> Exportar Información Presupuestaria
+    ya_en_pantalla = False
+    try:
+        if (
+            url_parcial.lower() in (page.url or "").lower()
+            and page.locator(cbo_tipo_sel).count() > 0
+            and page.locator(cbo_tipo_sel).first.is_visible()
+            and page.locator(btn_export_sel).count() > 0
+            and page.locator(btn_export_sel).first.is_visible()
+        ):
+            ya_en_pantalla = True
+    except Exception:
+        ya_en_pantalla = False
+
+    if not ya_en_pantalla:
+        link_loc = page.locator(menu_href_sel).first
+        if link_loc.count() == 0:
+            link_loc = page.locator(f"a:has-text('{menu_texto}')").first
+
+        if link_loc.count() > 0:
+            href = str(link_loc.get_attribute("href") or "").strip()
+            if not link_loc.is_visible():
+                # Expandir acordeón de Reportes (#ui-accordion-accordion-header-2)
+                acord_loc = page.locator(acord_rep_sel).first
+                if acord_loc.count() > 0:
+                    try:
+                        acord_cls = str(acord_loc.get_attribute("class") or "")
+                        if "ui-state-active" not in acord_cls.split():
+                            acord_loc.scroll_into_view_if_needed(timeout=3000)
+                            acord_loc.click(timeout=6000)
+                            page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+                # Expandir contenedores/submenús padre si el enlace sigue oculto
+                if not link_loc.is_visible():
+                    try:
+                        link_loc.evaluate(
+                            """el => {
+                                let cur = el.parentElement;
+                                while (cur && cur !== document.body) {
+                                    if (cur.tagName === 'LI') {
+                                        const toggle = cur.querySelector(':scope > a, :scope > span, :scope > div.hitarea');
+                                        if (toggle && toggle !== el) {
+                                            toggle.click();
+                                        }
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            }"""
+                        )
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+
+            if link_loc.is_visible():
+                print(f"  [Nav] Clic en menú Reportes -> '{menu_texto}' ({href or menu_href_sel})")
+                link_loc.scroll_into_view_if_needed(timeout=3000)
+                link_loc.click(timeout=10000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            elif href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                destino_url = urljoin(SIAF_ORIGIN, href)
+                print(f"  [Nav] Enlace en acordeón colapsado; abriendo href: {destino_url}")
+                page.goto(destino_url, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+            else:
+                print(f"  [Nav] Abriendo URL directa: {url_directa}")
+                page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
+                esperar_ajax_y_grid(page, timeout_ms=12000)
+        else:
+            print(f"  [Nav] Enlace '{menu_href_sel}' no encontrado en menú; abriendo URL directa: {url_directa}")
+            page.goto(url_directa, wait_until="domcontentloaded", timeout=30000)
+            esperar_ajax_y_grid(page, timeout_ms=12000)
+
+    # Esperar a que #cboTipo y #btnExport estén visibles
+    page.locator(cbo_tipo_sel).first.wait_for(state="visible", timeout=15000)
+    page.locator(btn_export_sel).first.wait_for(state="visible", timeout=15000)
+
+    # 3) Seleccionar año en #cboAnioEjecucion
+    if anio_str:
+        seleccionar_combo_siaf(page, cbo_anio_sel, anio_str, obligatorio=False)
+
+    # 4) Seleccionar tipo en #cboTipo ('G' = Gasto, 'I' = Ingreso)
+    cands_tipo = ["Gasto", "GASTO"] if tipo_norm == "G" else ["Ingreso", "INGRESO"]
+    seleccionar_combo_siaf(
+        page,
+        cbo_tipo_sel,
+        tipo_norm,
+        candidatos_extra=cands_tipo,
+        obligatorio=True,
+    )
+
+    # 5) Capturar descarga al pulsar #btnExport (timeout 120s)
+    print(f"  [Reportes SIAF] Pulsando {btn_export_sel} y esperando descarga de {etiqueta_tipo}...")
+    with page.expect_download(timeout=120000) as download_info:
+        page.locator(btn_export_sel).first.click(timeout=10000)
+
+    download = download_info.value
+    suggested_name = str(download.suggested_filename or f"{etiqueta_tipo}.xls").strip()
+    ext = Path(suggested_name).suffix.lower() or ".xls"
+    if ext not in (".xls", ".xlsx", ".csv"):
+        ext = ".xls"
+
+    # 6) Guardar en datos/reportes_siaf/marco_presupuestal/ con timestamp + copia *_latest.xls
+    dest_dir = Path(carpeta_destino) if carpeta_destino is not None else WORK_DIRS["marco_presupuestal"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = timestamp_slug()
+    nombre_archivo = f"{etiqueta_tipo}_{ts}{ext}"
+    ruta_archivo = dest_dir / nombre_archivo
+    ruta_latest = dest_dir / f"{etiqueta_tipo}_latest{ext}"
+
+    download.save_as(str(ruta_archivo))
+    shutil.copy2(str(ruta_archivo), str(ruta_latest))
+
+    tamano_bytes = ruta_archivo.stat().st_size
+    descargado_at = datetime.datetime.now().isoformat()
+
+    print(
+        f"  [OK][Reportes SIAF] {nombre_archivo} guardado ({tamano_bytes:,} bytes)\n"
+        f"       Ruta  : {ruta_archivo}\n"
+        f"       Último: {ruta_latest}"
+    )
+
+    return {
+        "ok": True,
+        "tipo": tipo_norm,
+        "anio": anio_str,
+        "ruta_archivo": str(ruta_archivo),
+        "ruta_latest": str(ruta_latest),
+        "nombre_archivo": nombre_archivo,
+        "tamano_bytes": tamano_bytes,
+        "descargado_at": descargado_at,
+    }
+
+
+def ejecutar_descarga_reporte_cli(
+    selectores: Dict[str, Any],
+    tipo: str = "G",
+    anio: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ejecuta en modo CLI la descarga de ReporteGasto ('G') o ReporteIngreso ('I')."""
+    tipo_norm = str(tipo or "G").strip().upper()
+    etiqueta = "ReporteGasto" if tipo_norm == "G" else "ReporteIngreso"
+    print(f"\n--- DESCARGA AUTOMÁTICA SIAF: {etiqueta} (tipo={tipo_norm}) ---")
+    if sync_playwright is None:
+        raise RuntimeError("Playwright no está instalado. Ejecute iniciar_gestor_opp.bat.")
+
+    with sync_playwright() as pw:
+        browser = lanzar_navegador_siaf(pw, headless=False)
+        context = browser.new_context(accept_downloads=True)
+        page = context.new_page()
+        print(f"Abriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+        input(">>> Inicie sesión en SIAF Web y presione ENTER para descargar el reporte... ")
+        res = descargar_reporte_siaf(page, tipo=tipo_norm, anio=anio, selectores=selectores)
+        browser.close()
+
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return res
+
+
 def descargar_reporte_individual(
     page: Page,
     clave_reporte: str,
@@ -2326,6 +4355,36 @@ def descargar_reporte_individual(
     mes: str,
     selectores: Dict[str, Any],
 ) -> Dict[str, Any]:
+    # Usar flujo calibrado Exportar Información Presupuestaria para Gasto / Marco / Ingreso
+    if clave_reporte in ("reporte_marco_presupuestal", "reporte_gastos", "reporte_ingresos"):
+        tipo_export = "I" if clave_reporte == "reporte_ingresos" else "G"
+        carpeta_key = (
+            "ingresos"
+            if clave_reporte == "reporte_ingresos"
+            else "marco_presupuestal"
+        )
+        res = descargar_reporte_siaf(
+            page,
+            tipo=tipo_export,
+            anio=anio,
+            carpeta_destino=WORK_DIRS.get(carpeta_key, WORK_DIRS["marco_presupuestal"]),
+            selectores=selectores,
+        )
+        nombre_map = {
+            "reporte_marco_presupuestal": "Marco Presupuestal (ReporteGasto)",
+            "reporte_gastos": "Reporte de Gastos (ReporteGasto)",
+            "reporte_ingresos": "Reporte de Ingresos (ReporteIngreso)",
+        }
+        return {
+            "reporte": clave_reporte,
+            "nombre": nombre_map.get(clave_reporte, clave_reporte),
+            "archivo": res["ruta_archivo"],
+            "nombre_archivo": res["nombre_archivo"],
+            "tamano_bytes": res["tamano_bytes"],
+            "estado": "OK",
+            "descargado_at": res["descargado_at"],
+        }
+
     reportes_map = selectores.get("reportes_siaf") or DEFAULT_REPORTES_CONFIG
     cfg = reportes_map.get(clave_reporte) or DEFAULT_REPORTES_CONFIG.get(clave_reporte)
     if not cfg:
@@ -2632,6 +4691,22 @@ def main() -> int:
         default="",
         help="Ruta directa al archivo lote_notas_siaf.json (ejecuta el flujo de notas directamente).",
     )
+    parser.add_argument(
+        "--descargar-reporte-gasto",
+        action="store_true",
+        help="Descarga ReporteGasto.xls (tipo='G') desde Exportar Información Presupuestaria de SIAF Web.",
+    )
+    parser.add_argument(
+        "--descargar-reporte-ingreso",
+        action="store_true",
+        help="Descarga ReporteIngreso.xls (tipo='I') desde Exportar Información Presupuestaria de SIAF Web.",
+    )
+    parser.add_argument(
+        "--anio",
+        type=str,
+        default="",
+        help="Ejercicio fiscal para descargas de reportes SIAF (por defecto el año vigente).",
+    )
     args = parser.parse_args()
 
     try:
@@ -2643,6 +4718,19 @@ def main() -> int:
     if args.calibrar:
         ejecutar_modo_calibracion(selectores)
         return 0
+
+    if args.descargar_reporte_gasto or args.descargar_reporte_ingreso:
+        tipo_cli = "I" if (args.descargar_reporte_ingreso and not args.descargar_reporte_gasto) else "G"
+        try:
+            ejecutar_descarga_reporte_cli(
+                selectores,
+                tipo=tipo_cli,
+                anio=args.anio.strip() or None,
+            )
+            return 0
+        except Exception as exc:
+            print(f"[ERROR] No se pudo descargar el reporte SIAF: {exc}")
+            return 1
 
     if args.lote or args.dry_run or args.forzar_etapa1:
         ejecutar_flujo_notas(
