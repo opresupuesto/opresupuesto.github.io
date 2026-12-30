@@ -1,7 +1,7 @@
 {
-  "app_version": "2.0.0",
+  "app_version": "2.0.1",
   "core_exe_version": "2.0.0",
-  "released_at": "2026-12-29T00:00:00Z",
-  "notes": "Instalación fija configurable en C:\\Gestor_OPP_SIAF, actualización interna automática, sincronización de ReporteGasto.xls desde SIAF Web y mejoras de Etapa 2/Etapa 4.",
+  "released_at": "2026-12-30T00:00:00Z",
+  "notes": "Compatibilidad reforzada con proxies SSL institucionales en Windows (truststore, curl.exe --ssl-no-revoke, PowerShell y respaldo controlado con verificación SHA-256 estricta), mejoras en Etapa 2/Etapa 4 y sincronización de ReporteGasto.xls.",
   "update_manifest_url_default": "https://github.com/opresupuesto/opresupuesto.github.io/releases/download/desktop-latest/version.json"
 }

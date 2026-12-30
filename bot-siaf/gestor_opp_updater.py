@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ DEFAULT_MANIFEST_URL = (
     "https://github.com/opresupuesto/opresupuesto.github.io/"
     "releases/download/desktop-latest/version.json"
 )
-DEFAULT_APP_VERSION = "2.0.0"
+DEFAULT_APP_VERSION = "2.0.1"
 DEFAULT_CORE_EXE_VERSION = "2.0.0"
 
 ALLOWED_APP_FILES: Tuple[str, ...] = (
@@ -326,48 +327,75 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _download_url_bytes(url: str, timeout: float = 10.0) -> bytes:
-    """Descarga bytes vía HTTPS usando el almacén de certificados de Windows (truststore)."""
-    inject_truststore_safe()
+_USER_AGENT = f"Gestor-OPP-SIAF-Updater/{DEFAULT_APP_VERSION}"
+
+
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    """Detecta errores de verificación de certificado raíz o proxy SSL corporativo."""
+    if isinstance(exc, ssl.SSLError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ssl.SSLError):
+        return True
+    msg = f"{exc} {reason or ''}".lower()
+    keywords = (
+        "certificate",
+        "certificado",
+        "proveedor de confianza",
+        "untrusted root",
+        "unknown issuer",
+        "self-signed",
+        "self signed",
+        "verify failed",
+        "unable to get local issuer",
+        "revocation",
+        "ssl",
+        "tls",
+        "schannel",
+    )
+    return any(k in msg for k in keywords)
+
+
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return 0
+
+
+def _download_via_urllib(
+    url: str,
+    dest_path: Optional[Path] = None,
+    timeout: float = 15.0,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    label: str = "Descargando actualización...",
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> bytes:
+    """Descarga usando urllib con el contexto SSL provisto (por defecto almacén nativo vía truststore)."""
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Gestor-OPP-SIAF-Updater/2.0",
+            "User-Agent": _USER_AGENT,
             "Accept": "application/json, application/octet-stream, */*",
             "Cache-Control": "no-cache",
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    open_kwargs: Dict[str, Any] = {"timeout": timeout}
+    if ssl_context is not None:
+        open_kwargs["context"] = ssl_context
 
+    with urllib.request.urlopen(req, **open_kwargs) as resp:
+        if dest_path is None:
+            return resp.read()
 
-def _download_url_to_file(
-    url: str,
-    dest_path: Path,
-    timeout: float = 60.0,
-    progress_cb: Optional[Callable[[int, int, str], None]] = None,
-    label: str = "Descargando actualización...",
-) -> Path:
-    """Descarga un archivo remoto a disco reportando progreso en bytes si se indica progress_cb."""
-    inject_truststore_safe()
-    dest_path = Path(dest_path)
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Gestor-OPP-SIAF-Updater/2.0",
-            "Cache-Control": "no-cache",
-        },
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
         total_hdr = resp.headers.get("Content-Length") or "0"
         try:
             total_bytes = int(total_hdr)
         except ValueError:
             total_bytes = 0
 
+        dest_path = Path(dest_path)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
         downloaded = 0
         with dest_path.open("wb") as out_fh:
             while True:
@@ -381,7 +409,319 @@ def _download_url_to_file(
                         progress_cb(downloaded, total_bytes, label)
                     except Exception:
                         pass
+        return b""
+
+
+def _download_via_windows_curl(
+    url: str,
+    dest_path: Path,
+    timeout: float = 30.0,
+) -> Path:
+    """
+    Descarga usando curl.exe nativo de Windows (Schannel + almacén de certificados de Windows)
+    con --ssl-no-revoke para evitar rechazos de revocación CRL/OCSP detrás de proxies corporativos.
+    """
+    curl_bin = shutil.which("curl.exe") if sys.platform == "win32" else None
+    if not curl_bin:
+        raise FileNotFoundError("curl.exe no disponible en este sistema.")
+
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    max_time = str(max(5, int(round(timeout))))
+    cmd = [
+        curl_bin,
+        "-fSL",
+        "--ssl-no-revoke",
+        "--max-time",
+        max_time,
+        "-A",
+        _USER_AGENT,
+        "-H",
+        "Cache-Control: no-cache",
+        "-o",
+        str(dest_path),
+        url,
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=max(10.0, timeout + 10.0),
+        creationflags=_subprocess_creationflags(),
+    )
+    if proc.returncode != 0 or not dest_path.exists() or dest_path.stat().st_size == 0:
+        err_txt = (proc.stderr or proc.stdout or f"código {proc.returncode}").strip()
+        raise RuntimeError(f"curl.exe falló ({proc.returncode}): {err_txt}")
     return dest_path
+
+
+def _download_via_windows_powershell(
+    url: str,
+    dest_path: Path,
+    timeout: float = 30.0,
+) -> Path:
+    """
+    Descarga usando PowerShell Invoke-WebRequest, que respeta el almacén de certificados
+    raíz de Windows y el proxy del sistema corporativo.
+    """
+    if sys.platform != "win32":
+        raise FileNotFoundError("PowerShell de Windows no disponible en este sistema.")
+    ps_bin = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not ps_bin:
+        raise FileNotFoundError("powershell.exe no disponible en este sistema.")
+
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    timeout_sec = max(5, int(round(timeout)))
+    ps_script = (
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+        "$ProgressPreference = 'SilentlyContinue'; "
+        "Invoke-WebRequest -UseBasicParsing -Uri $env:OPP_DL_URL "
+        "-OutFile $env:OPP_DL_OUT "
+        f"-TimeoutSec {timeout_sec} "
+        "-Headers @{ 'User-Agent' = $env:OPP_DL_UA; 'Cache-Control' = 'no-cache' }"
+    )
+    env = os.environ.copy()
+    env["OPP_DL_URL"] = url
+    env["OPP_DL_OUT"] = str(dest_path)
+    env["OPP_DL_UA"] = _USER_AGENT
+    proc = subprocess.run(
+        [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=max(15.0, timeout + 15.0),
+        creationflags=_subprocess_creationflags(),
+    )
+    if proc.returncode != 0 or not dest_path.exists() or dest_path.stat().st_size == 0:
+        err_txt = (proc.stderr or proc.stdout or f"código {proc.returncode}").strip()
+        raise RuntimeError(f"PowerShell Invoke-WebRequest falló ({proc.returncode}): {err_txt}")
+    return dest_path
+
+
+def _download_via_requests(
+    url: str,
+    dest_path: Optional[Path] = None,
+    timeout: float = 15.0,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    label: str = "Descargando actualización...",
+    verify: bool = True,
+) -> bytes:
+    """Descarga opcional usando la librería requests (si está disponible)."""
+    import requests  # type: ignore[import-not-found]
+
+    if not verify:
+        try:
+            import urllib3  # type: ignore[import-not-found]
+
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        except Exception:
+            pass
+
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/json, application/octet-stream, */*",
+        "Cache-Control": "no-cache",
+    }
+    with requests.get(url, headers=headers, timeout=timeout, stream=(dest_path is not None), verify=verify) as resp:
+        resp.raise_for_status()
+        if dest_path is None:
+            return resp.content
+
+        total_hdr = resp.headers.get("Content-Length") or "0"
+        try:
+            total_bytes = int(total_hdr)
+        except ValueError:
+            total_bytes = 0
+
+        dest_path = Path(dest_path)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        downloaded = 0
+        with dest_path.open("wb") as out_fh:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                out_fh.write(chunk)
+                downloaded += len(chunk)
+                if progress_cb is not None:
+                    try:
+                        progress_cb(downloaded, total_bytes, label)
+                    except Exception:
+                        pass
+        return b""
+
+
+def _download_url_bytes(url: str, timeout: float = 10.0) -> bytes:
+    """
+    Descarga bytes vía HTTPS con compatibilidad para proxies SSL corporativos en Windows:
+      1) Almacén nativo de certificados de Windows (truststore + urllib)
+      2) curl.exe --ssl-no-revoke (Schannel nativo de Windows)
+      3) PowerShell Invoke-WebRequest (almacén raíz de Windows)
+      4) Respaldo controlado (requests / urllib), preservando verificación SHA-256 en artefactos
+    """
+    inject_truststore_safe()
+    errors: List[Tuple[str, BaseException]] = []
+
+    # 1. Almacén nativo vía truststore + urllib
+    try:
+        return _download_via_urllib(url, dest_path=None, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception as exc:
+        errors.append(("truststore/urllib", exc))
+
+    # 2. Windows curl.exe --ssl-no-revoke (almacén Schannel)
+    if sys.platform == "win32":
+        tmp_path: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="opp_dl_curl_", suffix=".bin")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            _download_via_windows_curl(url, tmp_path, timeout=timeout)
+            return tmp_path.read_bytes()
+        except Exception as exc:
+            errors.append(("curl.exe --ssl-no-revoke", exc))
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+        # 3. Windows PowerShell Invoke-WebRequest
+        tmp_ps: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="opp_dl_ps_", suffix=".bin")
+            os.close(fd)
+            tmp_ps = Path(tmp_name)
+            _download_via_windows_powershell(url, tmp_ps, timeout=timeout)
+            return tmp_ps.read_bytes()
+        except Exception as exc:
+            errors.append(("PowerShell Invoke-WebRequest", exc))
+        finally:
+            if tmp_ps is not None:
+                tmp_ps.unlink(missing_ok=True)
+
+    # 4a. Respaldo verificado con requests (si está instalado)
+    try:
+        return _download_via_requests(url, dest_path=None, timeout=timeout, verify=True)
+    except ImportError:
+        pass
+    except Exception as exc:
+        errors.append(("requests", exc))
+
+    # 4b. Último recurso controlado SOLO si hubo error de certificado de proxy SSL institucional
+    if any(_is_ssl_cert_error(err) for _, err in errors):
+        print(
+            "[AVISO] Proxy SSL institucional detectado al consultar actualizaciones; "
+            "usando respaldo controlado de descarga (integridad protegida por SHA-256)."
+        )
+        try:
+            unverified_ctx = ssl._create_unverified_context()
+            return _download_via_urllib(url, dest_path=None, timeout=timeout, ssl_context=unverified_ctx)
+        except Exception as exc:
+            errors.append(("urllib-fallback-ssl", exc))
+            try:
+                return _download_via_requests(url, dest_path=None, timeout=timeout, verify=False)
+            except Exception as exc_req:
+                errors.append(("requests-fallback-ssl", exc_req))
+
+    # Re-lanzar el error principal para trazabilidad clara
+    raise errors[0][1]
+
+
+def _download_url_to_file(
+    url: str,
+    dest_path: Path,
+    timeout: float = 60.0,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    label: str = "Descargando actualización...",
+) -> Path:
+    """
+    Descarga un archivo remoto a disco intentando en orden:
+      1) truststore + urllib
+      2) curl.exe --ssl-no-revoke (Windows Schannel)
+      3) PowerShell Invoke-WebRequest (Windows Root CA)
+      4) Respaldo controlado (requests / urllib)
+    La integridad del paquete SIEMPRE se valida posteriormente mediante SHA-256 estricto.
+    """
+    inject_truststore_safe()
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    errors: List[Tuple[str, BaseException]] = []
+
+    # 1. Almacén nativo vía truststore + urllib
+    try:
+        _download_via_urllib(url, dest_path=dest_path, timeout=timeout, progress_cb=progress_cb, label=label)
+        return dest_path
+    except urllib.error.HTTPError:
+        raise
+    except Exception as exc:
+        errors.append(("truststore/urllib", exc))
+
+    # 2. Windows curl.exe --ssl-no-revoke
+    if sys.platform == "win32":
+        try:
+            _download_via_windows_curl(url, dest_path, timeout=timeout)
+            if progress_cb is not None:
+                size = dest_path.stat().st_size if dest_path.exists() else 0
+                try:
+                    progress_cb(size, size, label)
+                except Exception:
+                    pass
+            return dest_path
+        except Exception as exc:
+            errors.append(("curl.exe --ssl-no-revoke", exc))
+
+        # 3. Windows PowerShell Invoke-WebRequest
+        try:
+            _download_via_windows_powershell(url, dest_path, timeout=timeout)
+            if progress_cb is not None:
+                size = dest_path.stat().st_size if dest_path.exists() else 0
+                try:
+                    progress_cb(size, size, label)
+                except Exception:
+                    pass
+            return dest_path
+        except Exception as exc:
+            errors.append(("PowerShell Invoke-WebRequest", exc))
+
+    # 4a. Respaldo verificado con requests (si está instalado)
+    try:
+        _download_via_requests(
+            url, dest_path=dest_path, timeout=timeout, progress_cb=progress_cb, label=label, verify=True
+        )
+        return dest_path
+    except ImportError:
+        pass
+    except Exception as exc:
+        errors.append(("requests", exc))
+
+    # 4b. Último recurso controlado SOLO ante error de certificado de proxy SSL corporativo
+    if any(_is_ssl_cert_error(err) for _, err in errors):
+        print(
+            "[AVISO] Proxy SSL institucional detectado durante la descarga; "
+            "usando respaldo controlado (el paquete se validará estrictamente por SHA-256)."
+        )
+        try:
+            unverified_ctx = ssl._create_unverified_context()
+            _download_via_urllib(
+                url,
+                dest_path=dest_path,
+                timeout=timeout,
+                progress_cb=progress_cb,
+                label=label,
+                ssl_context=unverified_ctx,
+            )
+            return dest_path
+        except Exception as exc:
+            errors.append(("urllib-fallback-ssl", exc))
+            try:
+                _download_via_requests(
+                    url, dest_path=dest_path, timeout=timeout, progress_cb=progress_cb, label=label, verify=False
+                )
+                return dest_path
+            except Exception as exc_req:
+                errors.append(("requests-fallback-ssl", exc_req))
+
+    raise errors[0][1]
 
 
 def check_for_updates(cfg: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
