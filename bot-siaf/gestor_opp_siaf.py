@@ -165,6 +165,106 @@ def lanzar_navegador_siaf(pw: Any, headless: bool = False) -> Any:
     )
 
 
+def autocompletar_login_siaf(
+    page: Page,
+    siaf_user: str = "",
+    siaf_password: str = "",
+) -> bool:
+    """
+    Autocompleta los campos de Usuario (DNI) y Contraseña en la pantalla de login
+    de SIAF Web usando credenciales recibidas únicamente en memoria RAM (nunca
+    persistidas en disco ni impresas en logs), para que el analista solo ingrese el CAPTCHA.
+    """
+    user_val = str(siaf_user or "").strip()
+    pwd_val = str(siaf_password or "")
+    if not user_val and not pwd_val:
+        return False
+
+    try:
+        url_low = (page.url or "").lower()
+    except Exception:
+        url_low = ""
+
+    # Esperar brevemente a que los campos de login sean visibles en el DOM
+    try:
+        page.wait_for_selector("input[type='password']", timeout=3500)
+    except Exception:
+        if "/login" not in url_low:
+            return False
+
+    filled_user = False
+    filled_pwd = False
+
+    if user_val:
+        user_selectors = [
+            "#username",
+            "#usuario",
+            "#txtUsuario",
+            "input[name='j_username']",
+            "input[name='username']",
+            "input[name='usuario']",
+            "input[name*='usu' i]",
+            "input[id*='usu' i]",
+            "input[name*='user' i]",
+            "input[id*='user' i]",
+            "input[type='text']:not([name*='captcha' i]):not([id*='captcha' i])",
+        ]
+        for sel in user_selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
+                    loc.click(timeout=2000)
+                    loc.fill(user_val, timeout=2500)
+                    filled_user = True
+                    break
+            except Exception:
+                continue
+
+    if pwd_val:
+        pwd_selectors = [
+            "#password",
+            "#clave",
+            "#txtClave",
+            "input[name='j_password']",
+            "input[name='password']",
+            "input[name='clave']",
+            "input[type='password']",
+        ]
+        for sel in pwd_selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible() and loc.is_enabled():
+                    loc.click(timeout=2000)
+                    loc.fill(pwd_val, timeout=2500)
+                    filled_pwd = True
+                    break
+            except Exception:
+                continue
+
+    # Enfocar automáticamente el campo CAPTCHA si existe para agilizar el acceso
+    if filled_user or filled_pwd:
+        for cap_sel in (
+            "input[name*='captcha' i]",
+            "input[id*='captcha' i]",
+            "input[placeholder*='captcha' i]",
+            "input[name*='codigo' i]",
+        ):
+            try:
+                cap_loc = page.locator(cap_sel).first
+                if cap_loc.count() > 0 and cap_loc.is_visible() and cap_loc.is_enabled():
+                    cap_loc.click(timeout=1500)
+                    break
+            except Exception:
+                continue
+        print(
+            "[INFO] Credenciales SIAF autocompletadas en el formulario de acceso "
+            "(ingrese únicamente el código CAPTCHA)."
+        )
+        return True
+
+    return False
+
+
 def _build_work_dirs(base: Path) -> Dict[str, Path]:
     return {
         "cola_notas": base / "datos" / "cola_notas",
@@ -2432,6 +2532,313 @@ def _fallar_por_error_siaf_etapa2(
     raise RuntimeError(f"[{contexto}] SIAF devolvió error — {detalle_msg}")
 
 
+def _extraer_codigo_clasificador_celda(texto_celda: str) -> str:
+    """
+    Extrae el código numérico inicial de la celda Clasificador en #gridGasto y lo normaliza
+    con normalizar_clasificador(), evitando colisiones con números presentes en la descripción.
+    """
+    raw = str(texto_celda or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^\s*[^0-9]*([0-9][0-9.\s]*[0-9]|[0-9]+)", raw)
+    if m:
+        return normalizar_clasificador(m.group(1))
+    return normalizar_clasificador(raw)
+
+
+def _buscar_fila_grid_gasto(
+    page: Page,
+    grid_selector: str,
+    sec_func: str,
+    clasificador_cod: str,
+) -> Optional[Locator]:
+    """
+    Ubica una fila exacta en #gridGasto comparando las columnas 'SecFun' (normalizada a
+    4 dígitos) y 'Clasificador' (normalizada con normalizar_clasificador) según los
+    encabezados de #gbox_gridGasto, priorizando siempre td[aria-describedby === th.id]
+    y columnas visibles. Si la búsqueda por columnas exactas devuelve None, recurre
+    automáticamente a buscar_fila_jqgrid y, si tampoco encuentra la fila, imprime
+    diagnóstico detallado de encabezados y filas leídas de #gridGasto.
+    """
+    grid_id = grid_selector[1:] if grid_selector.startswith("#") else grid_selector
+    gbox_sel = f"#gbox_{grid_id}"
+    sf4 = str(sec_func or "").strip().zfill(4)
+    clasif_norm = normalizar_clasificador(clasificador_cod)
+
+    col_info: Dict[str, Any] = {}
+    try:
+        col_info = page.evaluate(
+            """(gboxSel) => {
+                const norm = (s) =>
+                    String(s || '')
+                        .normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .replace(/[^a-z0-9]+/gi, '')
+                        .toLowerCase();
+
+                const normKeepUnderscore = (s) =>
+                    String(s || '')
+                        .normalize('NFD')
+                        .replace(/[\\u0300-\\u036f]/g, '')
+                        .replace(/[^a-z0-9_]+/gi, '')
+                        .toLowerCase();
+
+                const isVisibleTh = (el) => {
+                    if (!el) return false;
+                    if (el.style && el.style.display === 'none') return false;
+                    try {
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    } catch (e) {}
+                    return true;
+                };
+
+                const gbox = document.querySelector(gboxSel);
+                if (!gbox) return { found: false, thsCount: 0, headers: [] };
+
+                // En jqGrid, usar tr.ui-jqgrid-labels th (fila real de columnas) para evitar
+                // desfases por filas de encabezados agrupados (colspan).
+                let ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead tr.ui-jqgrid-labels th'));
+                if (!ths.length) {
+                    ths = Array.from(gbox.querySelectorAll('.ui-jqgrid-htable thead th'));
+                }
+                if (!ths.length) return { found: false, thsCount: 0, headers: [] };
+
+                const headers = ths.map((th, idx) => ({
+                    idx,
+                    id: String(th.id || ''),
+                    text: String(th.textContent || '').replace(/\\s+/g, ' ').trim(),
+                    visible: isVisibleTh(th),
+                }));
+
+                const isSecFunHeader = (h) => {
+                    const idNorm = norm(h.id);
+                    const idUnder = normKeepUnderscore(h.id);
+                    const txtNorm = norm(h.text);
+                    const isCadena = txtNorm.includes('cadena') || idNorm.includes('cadena');
+                    const isRowNum =
+                        idNorm === 'rn' ||
+                        idUnder.endsWith('_rn') ||
+                        idNorm.endsWith('rownum') ||
+                        (txtNorm === '' && idNorm.endsWith('rn'));
+                    if (isCadena || isRowNum) return false;
+
+                    const matchTxt =
+                        txtNorm === 'secfun' ||
+                        txtNorm === 'secfunc' ||
+                        txtNorm === 'secuenciafuncional' ||
+                        txtNorm.startsWith('secfun');
+                    const matchId =
+                        idNorm.includes('secfun') ||
+                        idNorm.includes('secfunc') ||
+                        idUnder.includes('sec_fun') ||
+                        idUnder.includes('sec_func');
+                    return matchTxt || matchId;
+                };
+
+                const isClasifHeader = (h) => {
+                    const idNorm = norm(h.id);
+                    const txtNorm = norm(h.text);
+                    const matchTxt =
+                        txtNorm === 'clasificador' ||
+                        txtNorm === 'clasif' ||
+                        txtNorm.includes('clasificador') ||
+                        txtNorm.includes('especifica');
+                    const matchId =
+                        idNorm.includes('clasificador') ||
+                        idNorm.includes('clasif') ||
+                        idNorm.includes('especifica');
+                    return matchTxt || matchId;
+                };
+
+                // Priorizar columnas visibles y coincidencia exacta de texto sobre columnas ocultas/IDs internos
+                const pickBest = (predicate, preferExactTexts) => {
+                    const candidates = headers.filter(predicate);
+                    if (!candidates.length) return null;
+                    const scored = candidates.map((h) => {
+                        const t = norm(h.text);
+                        const idN = norm(h.id);
+                        let score = 0;
+                        if (h.visible) score += 100;
+                        if (h.id) score += 30;
+                        if (preferExactTexts.includes(t)) score += 50;
+                        else if (t) score += 20;
+                        if (idN.includes('idclasif') || idN.includes('tipoclasif')) score -= 40;
+                        return { h, score };
+                    });
+                    scored.sort((a, b) => b.score - a.score);
+                    return scored[0].h;
+                };
+
+                const secBest = pickBest(isSecFunHeader, ['secfun', 'secfunc', 'secuenciafuncional']);
+                const clasifBest = pickBest(isClasifHeader, ['clasificador', 'clasif', 'especifica']);
+
+                return {
+                    found: Boolean(secBest && clasifBest),
+                    secId: secBest ? secBest.id : '',
+                    secIdx: secBest ? secBest.idx : -1,
+                    clasifId: clasifBest ? clasifBest.id : '',
+                    clasifIdx: clasifBest ? clasifBest.idx : -1,
+                    thsCount: ths.length,
+                    headers,
+                };
+            }""",
+            gbox_sel,
+        ) or {}
+    except Exception:
+        col_info = {}
+
+    sec_id = str(col_info.get("secId") or "")
+    sec_idx = int(col_info.get("secIdx", -1))
+    clasif_id = str(col_info.get("clasifId") or "")
+    clasif_idx = int(col_info.get("clasifIdx", -1))
+    ths_count = int(col_info.get("thsCount", 0))
+
+    rows = obtener_filas_jqgrid(page, grid_selector)
+    total = rows.count()
+    filas_diagnostico: List[str] = []
+
+    if col_info.get("found"):
+        for idx in range(total):
+            row = rows.nth(idx)
+            try:
+                celdas = row.evaluate(
+                    """(tr, params) => {
+                        const norm = (s) =>
+                            String(s || '')
+                                .normalize('NFD')
+                                .replace(/[\\u0300-\\u036f]/g, '')
+                                .replace(/[^a-z0-9]+/gi, '')
+                                .toLowerCase();
+                        const normUnder = (s) =>
+                            String(s || '')
+                                .normalize('NFD')
+                                .replace(/[\\u0300-\\u036f]/g, '')
+                                .replace(/[^a-z0-9_]+/gi, '')
+                                .toLowerCase();
+                        const isVisibleTd = (td) => {
+                            if (!td) return false;
+                            if (td.style && td.style.display === 'none') return false;
+                            try {
+                                const st = window.getComputedStyle(td);
+                                if (st.display === 'none' || st.visibility === 'hidden') return false;
+                            } catch (e) {}
+                            return true;
+                        };
+
+                        const tds = Array.from(tr.querySelectorAll('td'));
+                        const sameCount = params.thsCount > 0 && tds.length === params.thsCount;
+
+                        const pick = (colId, colIdx, kind) => {
+                            let td = null;
+                            // 1. Prioridad absoluta: aria-describedby === th.id
+                            if (colId) {
+                                td = tds.find((c) => String(c.getAttribute('aria-describedby') || '') === colId) || null;
+                            }
+                            // 2. Respaldo por aria-describedby semántico en <td> (priorizando visibles)
+                            if (!td) {
+                                const matchTd = (c) => {
+                                    const desc = String(c.getAttribute('aria-describedby') || '');
+                                    const dNorm = norm(desc);
+                                    const dUnder = normUnder(desc);
+                                    if (kind === 'sec') {
+                                        if (dNorm.includes('cadena') || dUnder.endsWith('_rn') || dNorm === 'rn') return false;
+                                        return (
+                                            dNorm.includes('secfun') ||
+                                            dNorm.includes('secfunc') ||
+                                            dUnder.includes('sec_fun') ||
+                                            dUnder.includes('sec_func')
+                                        );
+                                    }
+                                    return (
+                                        dNorm.includes('clasificador') ||
+                                        dNorm.includes('clasif') ||
+                                        dNorm.includes('especifica')
+                                    );
+                                };
+                                td =
+                                    tds.find((c) => isVisibleTd(c) && matchTd(c)) ||
+                                    tds.find(matchTd) ||
+                                    null;
+                            }
+                            // 3. Índice posicional SOLO si el total de <td> coincide con el total de <th>
+                            if (!td && sameCount && colIdx >= 0 && colIdx < tds.length) {
+                                td = tds[colIdx];
+                            }
+                            return td ? String(td.textContent || '').trim() : '';
+                        };
+
+                        return {
+                            sec: pick(params.secId, params.secIdx, 'sec'),
+                            clasif: pick(params.clasifId, params.clasifIdx, 'clasif'),
+                            tdCount: tds.length,
+                        };
+                    }""",
+                    {
+                        "secId": sec_id,
+                        "secIdx": sec_idx,
+                        "clasifId": clasif_id,
+                        "clasifIdx": clasif_idx,
+                        "thsCount": ths_count,
+                    },
+                )
+            except Exception:
+                continue
+
+            if not isinstance(celdas, dict):
+                continue
+
+            sec_raw = str(celdas.get("sec") or "").strip()
+            clasif_raw = str(celdas.get("clasif") or "").strip()
+            filas_diagnostico.append(f"fila[{idx}] SecFun='{sec_raw}' | Clasif='{clasif_raw}'")
+
+            sec_digits = re.sub(r"[^0-9]", "", sec_raw)
+            if not sec_digits or sec_digits.zfill(4) != sf4:
+                continue
+
+            clasif_cell_norm = _extraer_codigo_clasificador_celda(clasif_raw)
+            clasif_full_norm = normalizar_clasificador(clasif_raw)
+            if clasif_cell_norm != clasif_norm and clasif_full_norm != clasif_norm:
+                continue
+
+            return row
+
+    # Fallback automático seguro a buscar_fila_jqgrid ante cualquier fallo de búsqueda por columnas
+    print(
+        f"  [WARN][Etapa 2] Búsqueda por columnas exactas en {gbox_sel} devolvió None "
+        f"para Meta {sf4} / {clasificador_cod} (secId='{sec_id}', clasifId='{clasif_id}'). "
+        f"Ejecutando respaldo buscar_fila_jqgrid..."
+    )
+    fila_fallback = buscar_fila_jqgrid(
+        page,
+        grid_selector,
+        clasificador_cod=clasificador_cod,
+        sec_func=sf4,
+    )
+    if fila_fallback is not None:
+        return fila_fallback
+
+    # Diagnóstico inmediato si tampoco el respaldo ubicó la fila
+    headers_diag = col_info.get("headers") if isinstance(col_info, dict) else []
+    print(f"  [DIAG][Etapa 2] No se encontró Meta {sf4} / {clasificador_cod} en {grid_selector}.")
+    print(f"  [DIAG][Etapa 2] Encabezados detectados ({len(headers_diag or [])}) en {gbox_sel}:")
+    for h in headers_diag or []:
+        vis = "visible" if h.get("visible") else "oculto"
+        print(f"    - th[{h.get('idx')}] id='{h.get('id')}' text='{h.get('text')}' ({vis})")
+    if not filas_diagnostico:
+        for idx in range(total):
+            try:
+                txt = rows.nth(idx).inner_text(timeout=1000).replace("\n", " | ").strip()
+            except Exception:
+                txt = "<no legible>"
+            filas_diagnostico.append(f"fila[{idx}] {txt}")
+    print(f"  [DIAG][Etapa 2] Filas leídas ({len(filas_diagnostico)}) en {grid_selector}:")
+    for line in filas_diagnostico:
+        print(f"    - {line}")
+
+    return None
+
+
 def _digitar_entero_grid_gasto(
     page: Page,
     fila_loc: Locator,
@@ -2440,42 +2847,49 @@ def _digitar_entero_grid_gasto(
     etiqueta: str,
 ) -> None:
     """
-    Digita un entero puro en una celda de #gridGasto limpiando explícitamente el '0' inicial:
-      click() -> Control+A -> Backspace -> fill(monto_str) -> verifica input_value == monto_str -> Tab.
+    Digita un entero puro en una celda de #gridGasto emulando escritura humana exacta
+    (un único disparo nativo de change/blur al salir con Tab):
+      scroll_into_view -> click -> Control+A -> Backspace (y Delete si queda texto)
+      -> press_sequentially(monto_str, delay=35) -> verifica solo dígitos == monto_str
+      -> único Tab -> espera jQuery AJAX (jQuery.active === 0).
     """
     monto_str = _monto_entero_puro(monto_entero)
     inp = fila_loc.locator(input_selector).first
     inp.scroll_into_view_if_needed(timeout=3000)
 
+    valor_antes_tab = ""
+    verificado = False
+
     for intento in range(2):
         inp.click(timeout=5000)
         inp.press("Control+A")
         inp.press("Backspace")
-        inp.fill(monto_str)
-        actual = str(inp.input_value(timeout=3000) or "").strip()
-        if actual == monto_str:
-            break
-        if intento == 1:
-            # Respaldo directo si la máscara del input dejó restos del '0' inicial
-            inp.evaluate(
-                """(el, val) => {
-                    el.value = val;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }""",
-                monto_str,
-            )
-            actual = str(inp.input_value(timeout=3000) or "").strip()
-            if actual != monto_str:
-                raise RuntimeError(
-                    f"[{etiqueta}] No se pudo fijar el entero '{monto_str}' en '{input_selector}' "
-                    f"(valor leído: '{actual}')."
-                )
+        restante = str(inp.input_value(timeout=3000) or "").strip()
+        if restante:
+            inp.press("Control+A")
+            inp.press("Delete")
 
-    try:
-        inp.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
-    except Exception:
-        pass
+        inp.press_sequentially(monto_str, delay=35)
+        valor_antes_tab = str(inp.input_value(timeout=3000) or "").strip()
+        digitos_leidos = re.sub(r"[^0-9]", "", valor_antes_tab)
+        if digitos_leidos == monto_str:
+            verificado = True
+            break
+
+        print(
+            f"  [WARN][{etiqueta}] Intento {intento + 1}: monto digitado='{monto_str}', "
+            f"valor leído antes de Tab='{valor_antes_tab}' (dígitos='{digitos_leidos}'). Reintentando..."
+        )
+
+    if not verificado:
+        raise RuntimeError(
+            f"[{etiqueta}] No se pudo digitar el entero '{monto_str}' en '{input_selector}' "
+            f"(valor leído: '{valor_antes_tab}')."
+        )
+
+    print(
+        f"  [INFO][{etiqueta}] Antes de Tab -> digitado='{monto_str}' | input='{valor_antes_tab}'"
+    )
 
     inp.press("Tab")
     page.wait_for_timeout(250)
@@ -2487,6 +2901,14 @@ def _digitar_entero_grid_gasto(
     except Exception:
         pass
     page.wait_for_timeout(120)
+
+    try:
+        valor_despues_tab = str(inp.input_value(timeout=2000) or "").strip()
+    except Exception:
+        valor_despues_tab = "<no disponible>"
+    print(
+        f"  [INFO][{etiqueta}] Después de Tab -> digitado='{monto_str}' | input='{valor_despues_tab}'"
+    )
 
 
 def confirmar_continuar_ajuste_cli(resumen_ajuste: Dict[str, Any]) -> bool:
@@ -2629,11 +3051,11 @@ def ejecutar_etapa2_nota_modificacion(
         sf = str(linea.get("sec_func") or "").strip().zfill(4)
         clasif = str(linea.get("clasificador_cod") or "").strip()
 
-        fila_gasto = buscar_fila_jqgrid(
+        fila_gasto = _buscar_fila_grid_gasto(
             page,
             cfg["grid_gasto"],
-            clasificador_cod=clasif,
-            sec_func=sf,
+            sf,
+            clasif,
         )
         if fila_gasto is None:
             if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
@@ -2803,11 +3225,11 @@ def ejecutar_etapa2_nota_modificacion(
         clasif = str(linea.get("clasificador_cod") or "").strip()
         monto_c = creditos_reales_por_idx[idx_c]
 
-        fila_gasto = buscar_fila_jqgrid(
+        fila_gasto = _buscar_fila_grid_gasto(
             page,
             cfg["grid_gasto"],
-            clasificador_cod=clasif,
-            sec_func=sf,
+            sf,
+            clasif,
         )
         if fila_gasto is None:
             if dry_run and f"{sf}:{clasif}" in fallbacks_ejecutados:
@@ -3434,6 +3856,12 @@ def _inspeccionar_filas_grid_nota_pca(
                     pimVal,
                     hasDisminucion: Boolean(inpDism),
                     hasIncremento: Boolean(inpInc),
+                    disminucionDisabled: Boolean(
+                        inpDism && (inpDism.disabled || inpDism.readOnly || inpDism.hasAttribute('disabled') || inpDism.hasAttribute('readonly'))
+                    ),
+                    incrementoDisabled: Boolean(
+                        inpInc && (inpInc.disabled || inpInc.readOnly || inpInc.hasAttribute('disabled') || inpInc.hasAttribute('readonly'))
+                    ),
                     disminucionVal: inpDism ? String(inpDism.value || '').trim() : '',
                     incrementoVal: inpInc ? String(inpInc.value || '').trim() : '',
                 });
@@ -3582,21 +4010,39 @@ def ejecutar_etapa4_priorizacion_pca(
     fila_ref.click(timeout=8000)
     esperar_ajax_y_grid(page, cfg["modal_grid_pca"], timeout_ms=15000)
 
-    # Consolidar incremento (crédito) y disminución (anulación) por clasificador normalizado
-    movs_por_clasif: Dict[str, Dict[str, Any]] = {}
+    # Construir conjunto de clasificadores normalizados involucrados en la nota
+    clasifs_nota: set = set()
+    clasif_label_by_norm: Dict[str, str] = {}
     for linea in detalle:
         clasif = str(linea.get("clasificador_cod") or "").strip()
         norm = normalizar_clasificador(clasif)
         if not norm:
             continue
-        acc = movs_por_clasif.setdefault(
-            norm, {"clasificador_cod": clasif, "incremento": 0.0, "disminucion": 0.0}
-        )
-        acc["incremento"] += float(linea.get("credito") or 0)
-        acc["disminucion"] += float(linea.get("anulacion") or 0)
+        clasifs_nota.add(norm)
+        clasif_label_by_norm.setdefault(norm, clasif)
+
+    def _coincidir_clasifs_fila(r_info: Dict[str, Any]) -> List[str]:
+        clasif_digits = str(r_info.get("clasifDigits") or "").strip()
+        row_digits = str(r_info.get("rowDigits") or "").strip()
+        matches: List[str] = []
+        for norm_cod in sorted(clasifs_nota):
+            if not norm_cod:
+                continue
+            if (
+                (clasif_digits and (norm_cod == clasif_digits or norm_cod in clasif_digits))
+                or (row_digits and norm_cod in row_digits)
+                or (
+                    clasif_digits
+                    and len(clasif_digits) >= 4
+                    and clasif_digits.startswith("2")
+                    and norm_cod.startswith(clasif_digits)
+                )
+            ):
+                matches.append(norm_cod)
+        return matches
 
     # ------------------------------------------------------------------------
-    # FASE 1 — DISMINUCIONES PRIMERO (todos los negativos de 'PIM - Priorizado')
+    # FASE 1 — DISMINUCIONES PRIMERO (solo filas de la nota con PIM - Priorizado < 0)
     # ------------------------------------------------------------------------
     inspeccion_f1 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
     pim_header = inspeccion_f1.get("pimColHeader") or inspeccion_f1.get("pimColId") or "(no detectada)"
@@ -3608,20 +4054,28 @@ def ejecutar_etapa4_priorizacion_pca(
 
     pca_llenadas: List[Dict[str, Any]] = []
     rows_con_disminucion: set = set()
-    clasifs_con_disminucion: List[str] = []
+    clasifs_disminuidos: set = set()
 
-    # 1a) Recorrer TODAS las filas de #gridNotaPca con PIM - Priorizado < 0
     for r_info in filas_pca_f1:
-        pim_val = r_info.get("pimVal")
-        if pim_val is None or pim_val >= 0:
+        matched_norms = _coincidir_clasifs_fila(r_info)
+        if not matched_norms:
             continue
-        if not r_info.get("hasDisminucion"):
+        pim_val = r_info.get("pimVal")
+        if pim_val is None or float(pim_val) >= 0:
+            continue
+
+        row_key = r_info.get("rowId") or f"idx:{r_info.get('rowIndex')}"
+        clasif_label = r_info.get("clasifText") or clasif_label_by_norm.get(matched_norms[0], matched_norms[0])
+
+        if not r_info.get("hasDisminucion") or r_info.get("disminucionDisabled"):
+            print(
+                f"  [AVISO][Etapa 4][Fase 1] Input de Disminución deshabilitado o ausente "
+                f"para '{clasif_label}' (PIM - Priorizado={r_info.get('pimRaw')}); se omite sin error."
+            )
             continue
 
         monto_abs = abs(float(pim_val))
         monto_str = _formatear_monto_pca(monto_abs)
-        row_key = r_info.get("rowId") or f"idx:{r_info.get('rowIndex')}"
-        clasif_label = r_info.get("clasifText") or r_info.get("rowText") or row_key
 
         print(
             f"  [Etapa 4][Fase 1] Negativo en PIM - Priorizado ({r_info.get('pimRaw')}) "
@@ -3641,7 +4095,8 @@ def ejecutar_etapa4_priorizacion_pca(
             etiqueta=f"Etapa 4 Fase 1 Disminución ({clasif_label})",
         )
         rows_con_disminucion.add(row_key)
-        clasifs_con_disminucion.append(str(r_info.get("rowDigits") or ""))
+        for m_cod in matched_norms:
+            clasifs_disminuidos.add(m_cod)
         pca_llenadas.append(
             {
                 "clasificador_cod": clasif_label,
@@ -3651,109 +4106,89 @@ def ejecutar_etapa4_priorizacion_pca(
             }
         )
 
-    # 1b) Disminuciones adicionales declaradas en la nota que no figuraron aún como negativas
-    for norm_cod, datos in movs_por_clasif.items():
-        dism = float(datos.get("disminucion") or 0.0)
-        if dism <= 0:
-            continue
-        ya_aplicada = any(norm_cod in d_str for d_str in clasifs_con_disminucion if d_str)
-        if ya_aplicada:
-            print(
-                f"  [Etapa 4][Fase 1] Disminución de {datos['clasificador_cod']} ya cubierta por saldo negativo PIM - Priorizado."
-            )
-            continue
-
-        fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
-        if fila_pca is None:
-            raise RuntimeError(
-                f"[Etapa 4][Fase 1] No se ubicó el clasificador de disminución {datos['clasificador_cod']} "
-                f"en {cfg['modal_grid_pca']}."
-            )
-        monto_str = _formatear_monto_pca(dism)
-        print(
-            f"  [Etapa 4][Fase 1] Disminución adicional de nota para {datos['clasificador_cod']} → Disminución={monto_str}"
-        )
-        _ingresar_monto_grid_pca(
-            page,
-            fila_pca,
-            cfg["input_disminucion"],
-            monto_str,
-            etiqueta=f"Etapa 4 Fase 1 Disminución adicional ({datos['clasificador_cod']})",
-        )
-        clasifs_con_disminucion.append(norm_cod)
-        pca_llenadas.append(
-            {
-                "clasificador_cod": datos["clasificador_cod"],
-                "incremento": 0,
-                "disminucion": int(round(dism)) if abs(dism - round(dism)) < 1e-6 else round(dism, 2),
-                "origen": "NOTA_ANULACION",
-            }
-        )
-
     # ------------------------------------------------------------------------
-    # FASE 2 — INCREMENTOS DESPUÉS (créditos de la nota / PIM - Priorizado > 0)
+    # FASE 2 — INCREMENTOS DESPUÉS (solo filas de la nota NO disminuidas y con PIM - Priorizado > 0)
     # ------------------------------------------------------------------------
     inspeccion_f2 = _inspeccionar_filas_grid_nota_pca(page, cfg["modal_grid_pca"])
     filas_pca_f2 = inspeccion_f2.get("rows") or []
+    rows_con_incremento: set = set()
 
-    for norm_cod, datos in movs_por_clasif.items():
-        inc_nota = float(datos.get("incremento") or 0.0)
-        if inc_nota <= 0:
+    for r_info in filas_pca_f2:
+        matched_norms = _coincidir_clasifs_fila(r_info)
+        if not matched_norms:
             continue
 
-        fila_info_match = None
-        for r_info in filas_pca_f2:
-            if norm_cod in str(r_info.get("clasifDigits") or "") or norm_cod in str(r_info.get("rowDigits") or ""):
-                fila_info_match = r_info
-                break
+        row_key = r_info.get("rowId") or f"idx:{r_info.get('rowIndex')}"
+        clasif_label = r_info.get("clasifText") or clasif_label_by_norm.get(matched_norms[0], matched_norms[0])
 
-        if fila_info_match is not None:
-            fila_pca = _localizar_fila_grid_nota_pca(
-                page,
-                cfg["modal_grid_pca"],
-                str(fila_info_match.get("rowId") or ""),
-                int(fila_info_match.get("rowIndex") or 0),
-            )
-            pim_pos = fila_info_match.get("pimVal")
-        else:
-            fila_pca = buscar_fila_jqgrid(page, cfg["modal_grid_pca"], clasificador_cod=norm_cod)
-            pim_pos = None
-
-        if fila_pca is None:
-            raise RuntimeError(
-                f"[Etapa 4][Fase 2] No se ubicó el clasificador de incremento {datos['clasificador_cod']} "
-                f"en {cfg['modal_grid_pca']}."
-            )
-
-        monto_inc = inc_nota
-        if pim_pos is not None and 0 < float(pim_pos) < inc_nota:
+        if row_key in rows_con_disminucion or any(m_cod in clasifs_disminuidos for m_cod in matched_norms):
             print(
-                f"  [AVISO][Etapa 4][Fase 2] Para {datos['clasificador_cod']}, PIM - Priorizado={pim_pos} "
-                f"es menor que crédito={inc_nota}; se ajusta Incremento a {pim_pos} para respetar el saldo de marco."
+                f"  [INFO][Etapa 4][Fase 2] Clasificador '{clasif_label}' ya disminuido en Fase 1; "
+                f"se omite Incremento para no disminuir e incrementar el mismo clasificador."
             )
-            monto_inc = float(pim_pos)
+            continue
 
+        if row_key in rows_con_incremento:
+            continue
+
+        pim_val = r_info.get("pimVal")
+        if pim_val is None or float(pim_val) <= 0:
+            print(
+                f"  [AVISO][Etapa 4][Fase 2] Saldo PIM - Priorizado={r_info.get('pimRaw') or '0'} <= 0 "
+                f"para '{clasif_label}'; se omite Incremento."
+            )
+            continue
+
+        if not r_info.get("hasIncremento") or r_info.get("incrementoDisabled"):
+            print(
+                f"  [AVISO][Etapa 4][Fase 2] Input de Incremento deshabilitado o ausente "
+                f"para '{clasif_label}' (PIM - Priorizado={r_info.get('pimRaw')}); se omite sin error."
+            )
+            continue
+
+        monto_inc = float(pim_val)
         monto_str = _formatear_monto_pca(monto_inc)
         print(
-            f"  [Etapa 4][Fase 2] Incremento para {datos['clasificador_cod']} "
-            f"(PIM - Priorizado={pim_pos if pim_pos is not None else 'N/D'}) → Incremento={monto_str}"
+            f"  [Etapa 4][Fase 2] Incremento para '{clasif_label}' "
+            f"(PIM - Priorizado={r_info.get('pimRaw')}) → Incremento={monto_str}"
+        )
+        fila_pca = _localizar_fila_grid_nota_pca(
+            page,
+            cfg["modal_grid_pca"],
+            str(r_info.get("rowId") or ""),
+            int(r_info.get("rowIndex") or 0),
         )
         _ingresar_monto_grid_pca(
             page,
             fila_pca,
             cfg["input_incremento"],
             monto_str,
-            etiqueta=f"Etapa 4 Fase 2 Incremento ({datos['clasificador_cod']})",
+            etiqueta=f"Etapa 4 Fase 2 Incremento ({clasif_label})",
         )
-
+        rows_con_incremento.add(row_key)
         pca_llenadas.append(
             {
-                "clasificador_cod": datos["clasificador_cod"],
+                "clasificador_cod": clasif_label,
                 "incremento": int(round(monto_inc)) if abs(monto_inc - round(monto_inc)) < 1e-6 else round(monto_inc, 2),
                 "disminucion": 0,
-                "origen": "NOTA_CREDITO",
+                "origen": "PIM_PRIORIZADO_POSITIVO",
             }
         )
+
+    # Si no hubo ningún movimiento aplicable en #gridNotaPca, cerrar modal sin guardar
+    if not pca_llenadas:
+        print(
+            "  [INFO][Etapa 4] Ningún clasificador de la nota requirió Disminución ni Incremento "
+            "de Priorización PCA. Se cierra el modal sin guardar."
+        )
+        cerrar_modales_jquery_visibles(page)
+        return {
+            "dry_run": dry_run,
+            "pca_aprobada": True,
+            "pca_omitida": True,
+            "nro_nota_pca": "",
+            "lineas_pca": [],
+        }
 
     # Detección inmediata de alertas SIAF antes de pulsar #btnGuardar
     _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Antes de Guardar", solo_error_explicito=False)
@@ -3767,7 +4202,7 @@ def ejecutar_etapa4_priorizacion_pca(
                 f"Incremento: {p_row['incremento']} ({p_row.get('origen', '')})"
             )
         print("  [DRY-RUN][Etapa 4] Detenido justo antes de #btnGuardar y Aprobación PCA.\n")
-        return {"dry_run": True, "pca_aprobada": False, "lineas_pca": pca_llenadas}
+        return {"dry_run": True, "pca_aprobada": False, "nro_nota_pca": "", "lineas_pca": pca_llenadas}
 
     # Modo normal: Grabar PCA + verificar alertas de error + confirmar (Aceptar -> Aceptar)
     page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
@@ -3841,10 +4276,11 @@ def reportar_a_gestor_opp(
     nota: Dict[str, Any],
     nro_nota_siaf: str,
     estado_siaf: str,
+    nro_nota_pca: str = "",
 ) -> Dict[str, Any]:
     """
-    Reporta el N° de Nota SIAF y el estado final a Gestor OPP
-    mediante POST autenticado con sessionToken.
+    Reporta el N° de Nota SIAF, el N° de Priorización PCA (si existe) y el estado final
+    a Gestor OPP mediante POST autenticado con sessionToken.
     """
     if not api_url or not session_token:
         print("  [Sync] Sin URL API o sessionToken: resultado guardado solo en log local.")
@@ -3854,7 +4290,8 @@ def reportar_a_gestor_opp(
         print("  [Sync] Librería 'requests' no instalada: resultado guardado solo en log local.")
         return {"enviado": False, "motivo": "sin_requests"}
 
-    payload = {
+    clean_pca = str(nro_nota_pca or "").strip()
+    payload: Dict[str, Any] = {
         "action": _API_ACTION_SYNC_NOTA,
         "sessionToken": session_token,
         "id": str(nota.get("requerimiento_id") or "").strip(),
@@ -3862,8 +4299,12 @@ def reportar_a_gestor_opp(
         _API_FIELD_ESTADO_SIAF: estado_siaf,
         "tipo_modificacion": str(nota.get("tipo_modificacion") or "003").strip(),
     }
+    if clean_pca:
+        payload["nro_priorizacion_pca"] = clean_pca
+        payload["nro_nota_pca"] = clean_pca
 
-    print(f"  [Sync] Actualizando Gestor OPP ({payload['id']} -> {estado_siaf}, N° {nro_nota_siaf})...")
+    pca_log = f", PCA N° {clean_pca}" if clean_pca else ""
+    print(f"  [Sync] Actualizando Gestor OPP ({payload['id']} -> {estado_siaf}, N° {nro_nota_siaf}{pca_log})...")
     try:
         resp = requests.post(
             api_url,
@@ -3957,135 +4398,148 @@ def ejecutar_flujo_notas(
 
     with sync_playwright() as pw:
         browser = lanzar_navegador_siaf(pw, headless=False)
-        context = browser.new_context(accept_downloads=True)
-        page = context.new_page()
+        try:
+            context = browser.new_context(accept_downloads=True)
+            page = context.new_page()
 
-        print(f"\nAbriendo SIAF Web: {target_url}")
-        page.goto(target_url, wait_until="domcontentloaded")
-        print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
-        input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para continuar... ")
+            print(f"\nAbriendo SIAF Web: {target_url}")
+            page.goto(target_url, wait_until="domcontentloaded")
+            print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
+            input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para continuar... ")
 
-        asegurar_modulo_pliego(page, selectores)
+            asegurar_modulo_pliego(page, selectores)
 
-        for idx, nota in enumerate(notas, start=1):
-            req_code = str(nota.get("numero_requerimiento") or nota.get("requerimiento_id") or f"nota_{idx}")
-            rubro_cod = str(nota.get("rubro_cod") or "")
-            print(f"\n[{idx}/{len(notas)}] Procesando {req_code} (Rubro {rubro_cod})...")
+            for idx, nota in enumerate(notas, start=1):
+                req_code = str(nota.get("numero_requerimiento") or nota.get("requerimiento_id") or f"nota_{idx}")
+                rubro_cod = str(nota.get("rubro_cod") or "")
+                print(f"\n[{idx}/{len(notas)}] Procesando {req_code} (Rubro {rubro_cod})...")
 
-            registro: Dict[str, Any] = {
-                "indice": idx,
-                "dry_run": dry_run,
-                "forzar_etapa1": forzar_etapa1,
-                "requerimiento_id": nota.get("requerimiento_id", ""),
-                "numero_requerimiento": req_code,
-                "rubro_cod": rubro_cod,
-                "monto_total": nota.get("monto_total", 0),
-                "nro_nota_siaf": "",
-                "estado_siaf": "DRY_RUN" if dry_run else "ERROR",
-                "etapa1": {},
-                "etapa2": {},
-                "etapa3": {},
-                "etapa4": {},
-                "api_sync": {},
-                "error": "",
-                "screenshot_error": "",
-                "procesado_at": datetime.datetime.now().isoformat(),
-            }
+                registro: Dict[str, Any] = {
+                    "indice": idx,
+                    "dry_run": dry_run,
+                    "forzar_etapa1": forzar_etapa1,
+                    "requerimiento_id": nota.get("requerimiento_id", ""),
+                    "numero_requerimiento": req_code,
+                    "rubro_cod": rubro_cod,
+                    "monto_total": nota.get("monto_total", 0),
+                    "nro_nota_siaf": "",
+                    "nro_nota_pca": "",
+                    "nro_priorizacion_pca": "",
+                    "estado_siaf": "DRY_RUN" if dry_run else "ERROR",
+                    "etapa1": {},
+                    "etapa2": {},
+                    "etapa3": {},
+                    "etapa4": {},
+                    "api_sync": {},
+                    "error": "",
+                    "screenshot_error": "",
+                    "procesado_at": datetime.datetime.now().isoformat(),
+                }
 
-            try:
-                # Etapa 1 condicional
-                registro["etapa1"] = ejecutar_etapa1_clasificadores(
-                    page, nota, selectores, forzar_etapa1=forzar_etapa1, dry_run=dry_run
-                )
-
-                # Etapa 2: Nota 003 (+ pausa antes de Verificación si hubo ajuste de saldo)
-                def _guardar_resumen_ajuste_cli(resumen: Dict[str, Any]) -> None:
-                    registro["nro_nota_siaf"] = str(resumen.get("nro_nota_siaf") or "")
-                    registro["resumen_ajuste"] = resumen
-                    _guardar_json_log(
-                        log_path,
-                        {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados + [registro]},
+                try:
+                    # Etapa 1 condicional
+                    registro["etapa1"] = ejecutar_etapa1_clasificadores(
+                        page, nota, selectores, forzar_etapa1=forzar_etapa1, dry_run=dry_run
                     )
 
-                nro_nota, info_e2 = ejecutar_etapa2_nota_modificacion(
-                    page,
-                    nota,
-                    selectores,
-                    dry_run=dry_run,
-                    confirmar_continuar_ajuste=confirmar_continuar_ajuste_cli,
-                    on_resumen_ajuste=_guardar_resumen_ajuste_cli,
-                )
-                registro["nro_nota_siaf"] = nro_nota
-                registro["etapa2"] = info_e2
-                registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
-                if info_e2.get("resumen_ajuste") is not None:
-                    registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
-                if "continuar_aprobacion" in info_e2:
-                    registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
+                    # Etapa 2: Nota 003 (+ pausa antes de Verificación si hubo ajuste de saldo)
+                    def _guardar_resumen_ajuste_cli(resumen: Dict[str, Any]) -> None:
+                        registro["nro_nota_siaf"] = str(resumen.get("nro_nota_siaf") or "")
+                        registro["resumen_ajuste"] = resumen
+                        _guardar_json_log(
+                            log_path,
+                            {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados + [registro]},
+                        )
 
-                if dry_run:
-                    registro["etapa3"] = ejecutar_etapa3_aprobacion(
-                        page, nota, nro_nota, selectores, dry_run=True
+                    nro_nota, info_e2 = ejecutar_etapa2_nota_modificacion(
+                        page,
+                        nota,
+                        selectores,
+                        dry_run=dry_run,
+                        confirmar_continuar_ajuste=confirmar_continuar_ajuste_cli,
+                        on_resumen_ajuste=_guardar_resumen_ajuste_cli,
                     )
-                    registro["etapa4"] = ejecutar_etapa4_priorizacion_pca(
-                        page, nota, selectores, dry_run=True
-                    )
-                    registro["estado_siaf"] = "DRY_RUN_OK"
-                elif info_e2.get("continuar_aprobacion") is False:
-                    registro["continuar_aprobacion"] = False
-                    registro["estado_siaf"] = "REGISTRADO_SIAF"
-                    registro["api_sync"] = reportar_a_gestor_opp(
-                        api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
-                    )
-                else:
-                    estado_final = "APROBADO_SIAF"
-                    try:
+                    registro["nro_nota_siaf"] = nro_nota
+                    registro["etapa2"] = info_e2
+                    registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
+                    if info_e2.get("resumen_ajuste") is not None:
+                        registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
+                    if "continuar_aprobacion" in info_e2:
+                        registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
+
+                    if dry_run:
                         registro["etapa3"] = ejecutar_etapa3_aprobacion(
-                            page, nota, nro_nota, selectores, dry_run=False
+                            page, nota, nro_nota, selectores, dry_run=True
                         )
                         registro["etapa4"] = ejecutar_etapa4_priorizacion_pca(
-                            page, nota, selectores, dry_run=False
+                            page, nota, selectores, dry_run=True
                         )
-                    except Exception as exc_post:
-                        estado_final = "REGISTRADO_SIAF"
-                        registro["error"] = f"Registrada y verificada N° {nro_nota}, pendiente aprobación/PCA: {exc_post}"
-                        shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}_post.png"
+                        registro["estado_siaf"] = "DRY_RUN_OK"
+                    elif info_e2.get("continuar_aprobacion") is False:
+                        registro["continuar_aprobacion"] = False
+                        registro["estado_siaf"] = "REGISTRADO_SIAF"
+                        registro["api_sync"] = reportar_a_gestor_opp(
+                            api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
+                        )
+                    else:
+                        estado_final = "APROBADO_SIAF"
                         try:
-                            page.screenshot(path=str(shot), full_page=True)
-                            registro["screenshot_error"] = str(shot)
-                        except Exception:
-                            pass
-                        print(f"  [AVISO] {registro['error']}")
+                            registro["etapa3"] = ejecutar_etapa3_aprobacion(
+                                page, nota, nro_nota, selectores, dry_run=False
+                            )
+                            registro["etapa4"] = ejecutar_etapa4_priorizacion_pca(
+                                page, nota, selectores, dry_run=False
+                            )
+                        except Exception as exc_post:
+                            estado_final = "REGISTRADO_SIAF"
+                            registro["error"] = f"Registrada y verificada N° {nro_nota}, pendiente aprobación/PCA: {exc_post}"
+                            shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}_post.png"
+                            try:
+                                page.screenshot(path=str(shot), full_page=True)
+                                registro["screenshot_error"] = str(shot)
+                            except Exception:
+                                pass
+                            print(f"  [AVISO] {registro['error']}")
 
-                    registro["estado_siaf"] = estado_final
-                    registro["api_sync"] = reportar_a_gestor_opp(
-                        api_url, session_token, nota, nro_nota, estado_final
-                    )
-            except Exception as exc:
-                registro["error"] = str(exc)
-                shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}.png"
-                try:
-                    page.screenshot(path=str(shot), full_page=True)
-                    registro["screenshot_error"] = str(shot)
-                except Exception:
-                    pass
-                print(f"  [ERROR] Falló {req_code}: {exc}")
-                print(f"  [LOG] Captura guardada en: {shot}")
+                        nro_nota_pca = str((registro.get("etapa4") or {}).get("nro_nota_pca") or "").strip()
+                        registro["nro_nota_pca"] = nro_nota_pca
+                        registro["nro_priorizacion_pca"] = nro_nota_pca
+                        registro["estado_siaf"] = estado_final
+                        registro["api_sync"] = reportar_a_gestor_opp(
+                            api_url,
+                            session_token,
+                            nota,
+                            nro_nota,
+                            estado_final,
+                            nro_nota_pca=nro_nota_pca,
+                        )
+                except Exception as exc:
+                    registro["error"] = str(exc)
+                    shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(req_code)}.png"
+                    try:
+                        page.screenshot(path=str(shot), full_page=True)
+                        registro["screenshot_error"] = str(shot)
+                    except Exception:
+                        pass
+                    print(f"  [ERROR] Falló {req_code}: {exc}")
+                    print(f"  [LOG] Captura guardada en: {shot}")
+
+                    resultados.append(registro)
+                    _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
+
+                    if idx < len(notas):
+                        seguir = input("  ¿Desea continuar con la siguiente nota del lote? [S/n]: ").strip().lower()
+                        if seguir == "n":
+                            break
+                    continue
 
                 resultados.append(registro)
                 _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
-
-                if idx < len(notas):
-                    seguir = input("  ¿Desea continuar con la siguiente nota del lote? [S/n]: ").strip().lower()
-                    if seguir == "n":
-                        break
-                continue
-
-            resultados.append(registro)
-            _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
-
-        input("\nProceso de notas concluido. Presione ENTER para cerrar el navegador... ")
-        browser.close()
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     _guardar_json_log(log_path, {"lote": str(ruta_lote), "dry_run": dry_run, "resultados": resultados})
     print(f"\n[OK] Resumen guardado en: {log_path}")
@@ -4336,13 +4790,18 @@ def ejecutar_descarga_reporte_cli(
 
     with sync_playwright() as pw:
         browser = lanzar_navegador_siaf(pw, headless=False)
-        context = browser.new_context(accept_downloads=True)
-        page = context.new_page()
-        print(f"Abriendo SIAF Web: {DEFAULT_LOGIN_URL}")
-        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
-        input(">>> Inicie sesión en SIAF Web y presione ENTER para descargar el reporte... ")
-        res = descargar_reporte_siaf(page, tipo=tipo_norm, anio=anio, selectores=selectores)
-        browser.close()
+        try:
+            context = browser.new_context(accept_downloads=True)
+            page = context.new_page()
+            print(f"Abriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+            page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+            input(">>> Inicie sesión en SIAF Web y presione ENTER para descargar el reporte... ")
+            res = descargar_reporte_siaf(page, tipo=tipo_norm, anio=anio, selectores=selectores)
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return res
@@ -4473,40 +4932,43 @@ def ejecutar_flujo_reportes(selectores: Dict[str, Any]) -> None:
 
     with sync_playwright() as pw:
         browser = lanzar_navegador_siaf(pw, headless=False)
-        context = browser.new_context(accept_downloads=True)
-        page = context.new_page()
+        try:
+            context = browser.new_context(accept_downloads=True)
+            page = context.new_page()
 
-        print(f"\nAbriendo SIAF Web: {DEFAULT_LOGIN_URL}")
-        page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
-        print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
-        input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para iniciar las descargas... ")
+            print(f"\nAbriendo SIAF Web: {DEFAULT_LOGIN_URL}")
+            page.goto(DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+            print("\n>>> Ingrese su USUARIO, CLAVE y CAPTCHA en la ventana del navegador.")
+            input(">>> Cuando haya iniciado sesión en SIAF Web, presione ENTER aquí para iniciar las descargas... ")
 
-        asegurar_modulo_pliego(page, selectores)
+            asegurar_modulo_pliego(page, selectores)
 
-        for clave in seleccionados:
-            try:
-                res = descargar_reporte_individual(page, clave, anio, mes, selectores)
-                resultados.append(res)
-            except Exception as exc:
-                shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(clave)}_{timestamp_slug()}.png"
+            for clave in seleccionados:
                 try:
-                    page.screenshot(path=str(shot), full_page=True)
-                except Exception:
-                    pass
-                print(f"  [ERROR] No se pudo descargar {clave}: {exc}")
-                print(f"  [LOG] Captura guardada en: {shot}")
-                resultados.append(
-                    {
-                        "reporte": clave,
-                        "estado": "ERROR",
-                        "error": str(exc),
-                        "screenshot_error": str(shot),
-                        "descargado_at": datetime.datetime.now().isoformat(),
-                    }
-                )
-
-        input("\nDescarga de reportes concluida. Presione ENTER para cerrar el navegador... ")
-        browser.close()
+                    res = descargar_reporte_individual(page, clave, anio, mes, selectores)
+                    resultados.append(res)
+                except Exception as exc:
+                    shot = WORK_DIRS["logs"] / f"error_{sanitize_filename(clave)}_{timestamp_slug()}.png"
+                    try:
+                        page.screenshot(path=str(shot), full_page=True)
+                    except Exception:
+                        pass
+                    print(f"  [ERROR] No se pudo descargar {clave}: {exc}")
+                    print(f"  [LOG] Captura guardada en: {shot}")
+                    resultados.append(
+                        {
+                            "reporte": clave,
+                            "estado": "ERROR",
+                            "error": str(exc),
+                            "screenshot_error": str(shot),
+                            "descargado_at": datetime.datetime.now().isoformat(),
+                        }
+                    )
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     _guardar_json_log(log_path, {"anio": anio, "mes": mes, "resultados": resultados})
     print(f"\n[OK] Resumen de reportes guardado en: {log_path}")

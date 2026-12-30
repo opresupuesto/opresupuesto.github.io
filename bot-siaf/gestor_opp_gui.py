@@ -249,13 +249,14 @@ def _notificar_instancia_existente(oculto: bool = False) -> bool:
 
 class SiafSessionManager:
     """
-    Mantiene una sesión reutilizable de Chrome/Edge en SIAF Web dentro de un único
-    hilo dedicado (requisito de Playwright sync_api) para evitar pedir login/captcha
-    en cada descarga consecutiva de reportes.
+    Ejecuta operaciones de descarga en SIAF Web dentro de un hilo dedicado
+    (requisito de Playwright sync_api), autocompletando credenciales en memoria
+    cuando estén disponibles y cerrando automáticamente el navegador al terminar
+    sin dejar sesiones abiertas ni reutilizarlas.
     """
 
     def __init__(self) -> None:
-        self._tasks: "queue.Queue[Optional[Tuple[Callable[[Any], Any], Callable[[str], bool], Dict[str, Any], threading.Event]]]" = queue.Queue()
+        self._tasks: "queue.Queue[Optional[Tuple[Callable[[Any], Any], Callable[[str], bool], str, str, Dict[str, Any], threading.Event]]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._pw: Any = None
@@ -274,26 +275,6 @@ class SiafSessionManager:
             )
             self._thread.start()
 
-    def _is_page_logged_in(self) -> bool:
-        if self._page is None:
-            return False
-        try:
-            if self._page.is_closed():
-                return False
-            url_low = (self._page.url or "").lower()
-            if not url_low or "siafadmapp" not in url_low or "/login" in url_low:
-                return False
-            # Confirmar que existe algún control propio de sesión iniciada
-            has_shell = (
-                self._page.locator(
-                    "#rol, #ui-accordion-accordion-header-0, #ui-accordion-accordion-header-2, #cboAnioEjecucion, #cboTipo"
-                ).count()
-                > 0
-            )
-            return has_shell
-        except Exception:
-            return False
-
     def _close_browser_internal(self) -> None:
         for obj in (self._context, self._browser):
             if obj is not None:
@@ -305,19 +286,16 @@ class SiafSessionManager:
         self._context = None
         self._browser = None
 
-    def _ensure_page_ready(self, login_prompt_cb: Callable[[str], bool]) -> Any:
+    def _open_fresh_page(
+        self,
+        login_prompt_cb: Callable[[str], bool],
+        siaf_user: str = "",
+        siaf_password: str = "",
+    ) -> Any:
         if siaf_core.sync_playwright is None:
             raise RuntimeError(
                 "Playwright no está instalado en este equipo. Ejecute iniciar_gestor_opp.bat."
             )
-
-        if self._is_page_logged_in():
-            print("[INFO] Reutilizando sesión activa de Chrome/Edge en SIAF Web.")
-            try:
-                self._page.bring_to_front()
-            except Exception:
-                pass
-            return self._page
 
         self._close_browser_internal()
         if self._pw is None:
@@ -329,11 +307,27 @@ class SiafSessionManager:
         print(f"[INFO] Abriendo SIAF Web para iniciar sesión: {siaf_core.DEFAULT_LOGIN_URL}")
         self._page.goto(siaf_core.DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
 
-        ok_login = login_prompt_cb(
-            "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana de Chrome/Edge "
-            "y haga clic en Continuar para descargar el reporte automáticamente.\n\n"
-            "La ventana permanecerá abierta para reutilizar la sesión en próximas sincronizaciones."
-        )
+        prefilled = False
+        try:
+            prefilled = siaf_core.autocompletar_login_siaf(self._page, siaf_user, siaf_password)
+        except Exception as exc:
+            print(f"[AVISO] No se pudo autocompletar el login SIAF: {exc}")
+
+        if prefilled:
+            msg_login = (
+                "Se autocompletaron su usuario (DNI) y contraseña SIAF.\n\n"
+                "Ingrese únicamente el código CAPTCHA e inicie sesión en SIAF Web; "
+                "luego haga clic en Continuar para descargar el reporte automáticamente.\n\n"
+                "El navegador se cerrará automáticamente al terminar."
+            )
+        else:
+            msg_login = (
+                "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana del navegador "
+                "y haga clic en Continuar para descargar el reporte automáticamente.\n\n"
+                "El navegador se cerrará automáticamente al terminar."
+            )
+
+        ok_login = login_prompt_cb(msg_login)
         if not ok_login:
             self._close_browser_internal()
             raise RuntimeError("Operación cancelada por el usuario antes de iniciar sesión en SIAF Web.")
@@ -353,13 +347,19 @@ class SiafSessionManager:
                     self._pw = None
                 break
 
-            task_fn, login_prompt_cb, holder, done_ev = item
+            task_fn, login_prompt_cb, siaf_user, siaf_password, holder, done_ev = item
             try:
-                page = self._ensure_page_ready(login_prompt_cb)
+                page = self._open_fresh_page(
+                    login_prompt_cb,
+                    siaf_user=siaf_user,
+                    siaf_password=siaf_password,
+                )
                 holder["result"] = task_fn(page)
             except Exception as exc:
                 holder["error"] = exc
             finally:
+                # Cerrar siempre Chromium/Chrome/Edge al concluir la operación (sin reutilizar)
+                self._close_browser_internal()
                 done_ev.set()
 
     def run_with_page(
@@ -367,11 +367,13 @@ class SiafSessionManager:
         task_fn: Callable[[Any], Any],
         login_prompt_cb: Callable[[str], bool],
         timeout: float = 300.0,
+        siaf_user: str = "",
+        siaf_password: str = "",
     ) -> Any:
         self._ensure_worker_thread()
         holder: Dict[str, Any] = {}
         done_ev = threading.Event()
-        self._tasks.put((task_fn, login_prompt_cb, holder, done_ev))
+        self._tasks.put((task_fn, login_prompt_cb, siaf_user, siaf_password, holder, done_ev))
         finished = done_ev.wait(timeout=timeout)
         if not finished:
             raise TimeoutError(
@@ -438,11 +440,13 @@ class BridgeState:
         self.api_url: str = ""
         self.target_url: str = siaf_core.DEFAULT_LOGIN_URL
         self.session_token: str = ""
+        self.siaf_user: str = ""
+        self.siaf_password: str = ""
         self.busy: bool = False
         self.on_lote_received: Optional[Callable[[int], None]] = None
         self.on_show_requested: Optional[Callable[[], None]] = None
         self.on_download_reporte: Optional[
-            Callable[[str, Optional[str]], Tuple[int, Dict[str, Any]]]
+            Callable[[str, Optional[str], str, str], Tuple[int, Dict[str, Any]]]
         ] = None
         self.on_check_update: Optional[Callable[[], Dict[str, Any]]] = None
         self.on_apply_update: Optional[Callable[[], Tuple[int, Dict[str, Any]]]] = None
@@ -544,15 +548,23 @@ class BridgeState:
             }
         anio_raw = payload.get("anio")
         anio = str(anio_raw).strip() if anio_raw is not None and str(anio_raw).strip() else None
+        req_siaf_user = str(payload.get("siaf_user") or "").strip()
+        req_siaf_pwd = str(payload.get("siaf_password") or "")
 
         with self.lock:
+            if req_siaf_user:
+                self.siaf_user = req_siaf_user
+            if req_siaf_pwd:
+                self.siaf_password = req_siaf_pwd
+            eff_user = req_siaf_user or self.siaf_user
+            eff_pwd = req_siaf_pwd or self.siaf_password
             cb = self.on_download_reporte
         if cb is None:
             return 503, {
                 "ok": False,
                 "error": "El módulo de descarga SIAF no está listo en el aplicativo local.",
             }
-        return cb(tipo, anio)
+        return cb(tipo, anio, eff_user, eff_pwd)
 
     def receive_lote(self, payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         raw_lote = payload.get("lote") if isinstance(payload.get("lote"), dict) else payload
@@ -578,6 +590,16 @@ class BridgeState:
             or payload.get("sessionToken")
             or ""
         ).strip()
+        siaf_user = str(
+            payload.get("siaf_user")
+            or raw_lote.get("siaf_user")
+            or ""
+        ).strip()
+        siaf_password = str(
+            payload.get("siaf_password")
+            or raw_lote.get("siaf_password")
+            or ""
+        )
         api_url = str(
             raw_lote.get("gestor_opp_api_url")
             or payload.get("gestor_opp_api_url")
@@ -604,6 +626,10 @@ class BridgeState:
             self.target_url = target_url
             if token:
                 self.session_token = token
+            if siaf_user:
+                self.siaf_user = siaf_user
+            if siaf_password:
+                self.siaf_password = siaf_password
             total_queued = len(self.notas)
             callback = self.on_lote_received
 
@@ -2103,6 +2129,8 @@ class GestorOppDesktopApp:
             api_url = self.state.api_url
             target_url = self.state.target_url
             session_token = self.state.session_token
+            siaf_user = self.state.siaf_user
+            siaf_password = self.state.siaf_password
 
         if not notas:
             messagebox.showinfo(
@@ -2126,7 +2154,7 @@ class GestorOppDesktopApp:
         self._set_controls_busy(True)
         worker = threading.Thread(
             target=self._worker_enviar_notas,
-            args=(notas, api_url, target_url, session_token, dry_run, forzar_e1),
+            args=(notas, api_url, target_url, session_token, dry_run, forzar_e1, siaf_user, siaf_password),
             daemon=True,
         )
         worker.start()
@@ -2139,6 +2167,8 @@ class GestorOppDesktopApp:
         session_token: str,
         dry_run: bool,
         forzar_e1: bool,
+        siaf_user: str = "",
+        siaf_password: str = "",
     ) -> None:
         resultados: List[Dict[str, Any]] = []
         ts_lote = siaf_core.timestamp_slug()
@@ -2151,201 +2181,231 @@ class GestorOppDesktopApp:
             )
             with siaf_core.sync_playwright() as pw:
                 browser = siaf_core.lanzar_navegador_siaf(pw, headless=False)
-                context = browser.new_context(accept_downloads=True)
-                page = context.new_page()
+                try:
+                    context = browser.new_context(accept_downloads=True)
+                    page = context.new_page()
 
-                print(f"[INFO] Abriendo SIAF Web: {target_url}")
-                page.goto(target_url, wait_until="domcontentloaded")
+                    print(f"[INFO] Abriendo SIAF Web: {target_url}")
+                    page.goto(target_url, wait_until="domcontentloaded")
 
-                ok_login = self._esperar_login_grafico(
-                    "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana de Chromium "
-                    "y haga clic en Continuar."
-                )
-                if not ok_login:
-                    print("[AVISO] Envío cancelado por el usuario antes de iniciar.")
-                    self._set_notas_progress(0, "Envío cancelado por el usuario.")
-                    browser.close()
-                    return
-
-                self._set_notas_progress(5, "Verificando módulo Presupuestal Pliego...")
-                siaf_core.asegurar_modulo_pliego(page, self.selectores)
-
-                for idx, nota in enumerate(notas):
-                    req_code = str(
-                        nota.get("numero_requerimiento")
-                        or nota.get("requerimiento_id")
-                        or f"nota_{idx + 1}"
-                    )
-                    rubro_cod = str(nota.get("rubro_cod") or "")
-                    base_pct = 5.0 + (idx / total_notas) * 95.0
-                    span_pct = 95.0 / total_notas
-
-                    def stage_pct(frac: float, label: str) -> None:
-                        self._set_notas_progress(
-                            base_pct + span_pct * frac,
-                            f"[{idx + 1}/{total_notas}] {req_code} (Rubro {rubro_cod}) — {label}",
-                        )
-
-                    print(
-                        f"\n[{idx + 1}/{total_notas}] Procesando {req_code} (Rubro {rubro_cod})..."
-                    )
-                    registro: Dict[str, Any] = {
-                        "indice": idx + 1,
-                        "dry_run": dry_run,
-                        "forzar_etapa1": forzar_e1,
-                        "requerimiento_id": nota.get("requerimiento_id", ""),
-                        "numero_requerimiento": req_code,
-                        "rubro_cod": rubro_cod,
-                        "monto_total": nota.get("monto_total", 0),
-                        "nro_nota_siaf": "",
-                        "estado_siaf": "DRY_RUN" if dry_run else "ERROR",
-                        "etapa1": {},
-                        "etapa2": {},
-                        "etapa3": {},
-                        "etapa4": {},
-                        "api_sync": {},
-                        "error": "",
-                        "screenshot_error": "",
-                        "procesado_at": datetime.datetime.now().isoformat(),
-                    }
-
+                    prefilled = False
                     try:
-                        # Etapa 1 (0% -> 20% de la nota)
-                        stage_pct(0.05, "Etapa 1: Verificando clasificadores de gasto...")
-                        self._update_nota_row_ui(idx, "", "Etapa 1...")
-                        registro["etapa1"] = siaf_core.ejecutar_etapa1_clasificadores(
-                            page,
-                            nota,
-                            self.selectores,
-                            forzar_etapa1=forzar_e1,
-                            dry_run=dry_run,
+                        prefilled = siaf_core.autocompletar_login_siaf(page, siaf_user, siaf_password)
+                    except Exception as exc_prefill:
+                        print(f"[AVISO] No se pudo autocompletar el login SIAF: {exc_prefill}")
+
+                    if prefilled:
+                        msg_login = (
+                            "Se autocompletaron su usuario (DNI) y contraseña SIAF.\n\n"
+                            "Ingrese únicamente el código CAPTCHA e inicie sesión en SIAF Web; "
+                            "luego haga clic en Continuar.\n\n"
+                            "El navegador se cerrará automáticamente al finalizar el lote."
+                        )
+                    else:
+                        msg_login = (
+                            "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana del navegador "
+                            "y haga clic en Continuar.\n\n"
+                            "El navegador se cerrará automáticamente al finalizar el lote."
                         )
 
-                        # Etapa 2 (20% -> 50% de la nota)
-                        stage_pct(0.25, "Etapa 2: Registrando Nota Tipo 003 y Verificación...")
-                        self._update_nota_row_ui(idx, "", "Etapa 2...")
+                    ok_login = self._esperar_login_grafico(msg_login)
+                    if not ok_login:
+                        print("[AVISO] Envío cancelado por el usuario antes de iniciar.")
+                        self._set_notas_progress(0, "Envío cancelado por el usuario.")
+                        return
 
-                        def _guardar_resumen_ajuste_gui(resumen: Dict[str, Any]) -> None:
-                            nro_tmp = str(resumen.get("nro_nota_siaf") or "")
-                            registro["nro_nota_siaf"] = nro_tmp
-                            registro["resumen_ajuste"] = resumen
-                            self._update_nota_row_ui(idx, nro_tmp, "Esperando confirmación...")
-                            stage_pct(
-                                0.45,
-                                f"Pausa previa a Verificación (Nota N.° {nro_tmp} en PENDIENTE)...",
-                            )
-                            siaf_core._guardar_json_log(
-                                log_path,
-                                {"dry_run": dry_run, "resultados": resultados + [registro]},
-                            )
+                    self._set_notas_progress(5, "Verificando módulo Presupuestal Pliego...")
+                    siaf_core.asegurar_modulo_pliego(page, self.selectores)
 
-                        nro_nota, info_e2 = siaf_core.ejecutar_etapa2_nota_modificacion(
-                            page,
-                            nota,
-                            self.selectores,
-                            dry_run=dry_run,
-                            confirmar_continuar_ajuste=self.confirmar_continuar_ajuste,
-                            on_resumen_ajuste=_guardar_resumen_ajuste_gui,
+                    for idx, nota in enumerate(notas):
+                        req_code = str(
+                            nota.get("numero_requerimiento")
+                            or nota.get("requerimiento_id")
+                            or f"nota_{idx + 1}"
                         )
-                        registro["nro_nota_siaf"] = nro_nota
-                        registro["etapa2"] = info_e2
-                        registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
-                        if info_e2.get("resumen_ajuste") is not None:
-                            registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
-                        if "continuar_aprobacion" in info_e2:
-                            registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
+                        rubro_cod = str(nota.get("rubro_cod") or "")
+                        base_pct = 5.0 + (idx / total_notas) * 95.0
+                        span_pct = 95.0 / total_notas
 
-                        if dry_run:
-                            self._update_nota_row_ui(idx, nro_nota, "Simulada")
-                            stage_pct(0.55, "Etapa 3: Validando Aprobación (simulación)...")
-                            registro["etapa3"] = siaf_core.ejecutar_etapa3_aprobacion(
-                                page, nota, nro_nota, self.selectores, dry_run=True
+                        def stage_pct(frac: float, label: str) -> None:
+                            self._set_notas_progress(
+                                base_pct + span_pct * frac,
+                                f"[{idx + 1}/{total_notas}] {req_code} (Rubro {rubro_cod}) — {label}",
                             )
-                            stage_pct(0.80, "Etapa 4: Validando Priorización PCA (simulación)...")
-                            registro["etapa4"] = siaf_core.ejecutar_etapa4_priorizacion_pca(
-                                page, nota, self.selectores, dry_run=True
-                            )
-                            registro["estado_siaf"] = "DRY_RUN_OK"
-                            self._update_nota_row_ui(idx, "SIMULACIÓN", "SIMULACIÓN OK")
-                        elif info_e2.get("continuar_aprobacion") is False:
-                            registro["continuar_aprobacion"] = False
-                            registro["estado_siaf"] = "REGISTRADO_SIAF"
-                            stage_pct(0.92, "Sincronizando Nota en PENDIENTE con Gestor OPP...")
-                            registro["api_sync"] = siaf_core.reportar_a_gestor_opp(
-                                api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
-                            )
-                            self._update_nota_row_ui(idx, nro_nota, "REGISTRADO_SIAF (PENDIENTE)")
-                        else:
-                            self._update_nota_row_ui(idx, nro_nota, "Verificada" if nro_nota else "Simulada")
-                            estado_final = "APROBADO_SIAF"
-                            try:
-                                # Etapa 3 (50% -> 70%)
-                                stage_pct(0.55, f"Etapa 3: Aprobando Nota N° {nro_nota}...")
-                                self._update_nota_row_ui(idx, nro_nota, "Etapa 3...")
-                                registro["etapa3"] = siaf_core.ejecutar_etapa3_aprobacion(
-                                    page, nota, nro_nota, self.selectores, dry_run=False
-                                )
 
-                                # Etapa 4 (70% -> 90%)
-                                stage_pct(0.75, "Etapa 4: Priorización y Aprobación PCA...")
-                                self._update_nota_row_ui(idx, nro_nota, "Etapa 4 (PCA)...")
-                                registro["etapa4"] = siaf_core.ejecutar_etapa4_priorizacion_pca(
-                                    page, nota, self.selectores, dry_run=False
-                                )
-                            except Exception as exc_post:
-                                estado_final = "REGISTRADO_SIAF"
-                                registro["error"] = (
-                                    f"Registrada y verificada N° {nro_nota}, pendiente aprobación/PCA: {exc_post}"
-                                )
-                                shot = (
-                                    siaf_core.WORK_DIRS["logs"]
-                                    / f"error_{siaf_core.sanitize_filename(req_code)}_post.png"
-                                )
-                                try:
-                                    page.screenshot(path=str(shot), full_page=True)
-                                    registro["screenshot_error"] = str(shot)
-                                except Exception:
-                                    pass
-                                print(f"  [AVISO] {registro['error']}")
-
-                            # Sincronización con Gestor OPP (90% -> 100%)
-                            stage_pct(0.92, "Sincronizando estado con Gestor OPP...")
-                            registro["estado_siaf"] = estado_final
-                            registro["api_sync"] = siaf_core.reportar_a_gestor_opp(
-                                api_url, session_token, nota, nro_nota, estado_final
-                            )
-                            self._update_nota_row_ui(idx, nro_nota, estado_final)
-
-                        stage_pct(1.0, "Completado")
-                    except Exception as exc:
-                        registro["error"] = str(exc)
-                        shot = (
-                            siaf_core.WORK_DIRS["logs"]
-                            / f"error_{siaf_core.sanitize_filename(req_code)}.png"
+                        print(
+                            f"\n[{idx + 1}/{total_notas}] Procesando {req_code} (Rubro {rubro_cod})..."
                         )
+                        registro: Dict[str, Any] = {
+                            "indice": idx + 1,
+                            "dry_run": dry_run,
+                            "forzar_etapa1": forzar_e1,
+                            "requerimiento_id": nota.get("requerimiento_id", ""),
+                            "numero_requerimiento": req_code,
+                            "rubro_cod": rubro_cod,
+                            "monto_total": nota.get("monto_total", 0),
+                            "nro_nota_siaf": "",
+                            "nro_nota_pca": "",
+                            "nro_priorizacion_pca": "",
+                            "estado_siaf": "DRY_RUN" if dry_run else "ERROR",
+                            "etapa1": {},
+                            "etapa2": {},
+                            "etapa3": {},
+                            "etapa4": {},
+                            "api_sync": {},
+                            "error": "",
+                            "screenshot_error": "",
+                            "procesado_at": datetime.datetime.now().isoformat(),
+                        }
+
                         try:
-                            page.screenshot(path=str(shot), full_page=True)
-                            registro["screenshot_error"] = str(shot)
-                        except Exception:
-                            pass
-                        print(f"  [ERROR] Falló {req_code}: {exc}")
-                        print(f"  [LOG] Captura guardada en: {shot}")
-                        self._update_nota_row_ui(idx, registro["nro_nota_siaf"], "ERROR")
+                            # Etapa 1 (0% -> 20% de la nota)
+                            stage_pct(0.05, "Etapa 1: Verificando clasificadores de gasto...")
+                            self._update_nota_row_ui(idx, "", "Etapa 1...")
+                            registro["etapa1"] = siaf_core.ejecutar_etapa1_clasificadores(
+                                page,
+                                nota,
+                                self.selectores,
+                                forzar_etapa1=forzar_e1,
+                                dry_run=dry_run,
+                            )
+
+                            # Etapa 2 (20% -> 50% de la nota)
+                            stage_pct(0.25, "Etapa 2: Registrando Nota Tipo 003 y Verificación...")
+                            self._update_nota_row_ui(idx, "", "Etapa 2...")
+
+                            def _guardar_resumen_ajuste_gui(resumen: Dict[str, Any]) -> None:
+                                nro_tmp = str(resumen.get("nro_nota_siaf") or "")
+                                registro["nro_nota_siaf"] = nro_tmp
+                                registro["resumen_ajuste"] = resumen
+                                self._update_nota_row_ui(idx, nro_tmp, "Esperando confirmación...")
+                                stage_pct(
+                                    0.45,
+                                    f"Pausa previa a Verificación (Nota N.° {nro_tmp} en PENDIENTE)...",
+                                )
+                                siaf_core._guardar_json_log(
+                                    log_path,
+                                    {"dry_run": dry_run, "resultados": resultados + [registro]},
+                                )
+
+                            nro_nota, info_e2 = siaf_core.ejecutar_etapa2_nota_modificacion(
+                                page,
+                                nota,
+                                self.selectores,
+                                dry_run=dry_run,
+                                confirmar_continuar_ajuste=self.confirmar_continuar_ajuste,
+                                on_resumen_ajuste=_guardar_resumen_ajuste_gui,
+                            )
+                            registro["nro_nota_siaf"] = nro_nota
+                            registro["etapa2"] = info_e2
+                            registro["monto_total"] = nota.get("monto_total", registro["monto_total"])
+                            if info_e2.get("resumen_ajuste") is not None:
+                                registro["resumen_ajuste"] = info_e2["resumen_ajuste"]
+                            if "continuar_aprobacion" in info_e2:
+                                registro["continuar_aprobacion"] = bool(info_e2["continuar_aprobacion"])
+
+                            if dry_run:
+                                self._update_nota_row_ui(idx, nro_nota, "Simulada")
+                                stage_pct(0.55, "Etapa 3: Validando Aprobación (simulación)...")
+                                registro["etapa3"] = siaf_core.ejecutar_etapa3_aprobacion(
+                                    page, nota, nro_nota, self.selectores, dry_run=True
+                                )
+                                stage_pct(0.80, "Etapa 4: Validando Priorización PCA (simulación)...")
+                                registro["etapa4"] = siaf_core.ejecutar_etapa4_priorizacion_pca(
+                                    page, nota, self.selectores, dry_run=True
+                                )
+                                registro["estado_siaf"] = "DRY_RUN_OK"
+                                self._update_nota_row_ui(idx, "SIMULACIÓN", "SIMULACIÓN OK")
+                            elif info_e2.get("continuar_aprobacion") is False:
+                                registro["continuar_aprobacion"] = False
+                                registro["estado_siaf"] = "REGISTRADO_SIAF"
+                                stage_pct(0.92, "Sincronizando Nota en PENDIENTE con Gestor OPP...")
+                                registro["api_sync"] = siaf_core.reportar_a_gestor_opp(
+                                    api_url, session_token, nota, nro_nota, "REGISTRADO_SIAF"
+                                )
+                                self._update_nota_row_ui(idx, nro_nota, "REGISTRADO_SIAF (PENDIENTE)")
+                            else:
+                                self._update_nota_row_ui(idx, nro_nota, "Verificada" if nro_nota else "Simulada")
+                                estado_final = "APROBADO_SIAF"
+                                try:
+                                    # Etapa 3 (50% -> 70%)
+                                    stage_pct(0.55, f"Etapa 3: Aprobando Nota N° {nro_nota}...")
+                                    self._update_nota_row_ui(idx, nro_nota, "Etapa 3...")
+                                    registro["etapa3"] = siaf_core.ejecutar_etapa3_aprobacion(
+                                        page, nota, nro_nota, self.selectores, dry_run=False
+                                    )
+
+                                    # Etapa 4 (70% -> 90%)
+                                    stage_pct(0.75, "Etapa 4: Priorización y Aprobación PCA...")
+                                    self._update_nota_row_ui(idx, nro_nota, "Etapa 4 (PCA)...")
+                                    registro["etapa4"] = siaf_core.ejecutar_etapa4_priorizacion_pca(
+                                        page, nota, self.selectores, dry_run=False
+                                    )
+                                except Exception as exc_post:
+                                    estado_final = "REGISTRADO_SIAF"
+                                    registro["error"] = (
+                                        f"Registrada y verificada N° {nro_nota}, pendiente aprobación/PCA: {exc_post}"
+                                    )
+                                    shot = (
+                                        siaf_core.WORK_DIRS["logs"]
+                                        / f"error_{siaf_core.sanitize_filename(req_code)}_post.png"
+                                    )
+                                    try:
+                                        page.screenshot(path=str(shot), full_page=True)
+                                        registro["screenshot_error"] = str(shot)
+                                    except Exception:
+                                        pass
+                                    print(f"  [AVISO] {registro['error']}")
+
+                                # Sincronización con Gestor OPP (90% -> 100%)
+                                nro_nota_pca = str((registro.get("etapa4") or {}).get("nro_nota_pca") or "").strip()
+                                registro["nro_nota_pca"] = nro_nota_pca
+                                registro["nro_priorizacion_pca"] = nro_nota_pca
+                                stage_pct(0.92, "Sincronizando estado con Gestor OPP...")
+                                registro["estado_siaf"] = estado_final
+                                registro["api_sync"] = siaf_core.reportar_a_gestor_opp(
+                                    api_url,
+                                    session_token,
+                                    nota,
+                                    nro_nota,
+                                    estado_final,
+                                    nro_nota_pca=nro_nota_pca,
+                                )
+                                self._update_nota_row_ui(idx, nro_nota, estado_final)
+
+                            stage_pct(1.0, "Completado")
+                        except Exception as exc:
+                            registro["error"] = str(exc)
+                            shot = (
+                                siaf_core.WORK_DIRS["logs"]
+                                / f"error_{siaf_core.sanitize_filename(req_code)}.png"
+                            )
+                            try:
+                                page.screenshot(path=str(shot), full_page=True)
+                                registro["screenshot_error"] = str(shot)
+                            except Exception:
+                                pass
+                            print(f"  [ERROR] Falló {req_code}: {exc}")
+                            print(f"  [LOG] Captura guardada en: {shot}")
+                            self._update_nota_row_ui(idx, registro["nro_nota_siaf"], "ERROR")
+                            resultados.append(registro)
+                            siaf_core._guardar_json_log(
+                                log_path, {"dry_run": dry_run, "resultados": resultados}
+                            )
+                            if idx + 1 < total_notas:
+                                if not self._preguntar_continuar_error(req_code, str(exc)):
+                                    break
+                            continue
+
                         resultados.append(registro)
                         siaf_core._guardar_json_log(
                             log_path, {"dry_run": dry_run, "resultados": resultados}
                         )
-                        if idx + 1 < total_notas:
-                            if not self._preguntar_continuar_error(req_code, str(exc)):
-                                break
-                        continue
-
-                    resultados.append(registro)
-                    siaf_core._guardar_json_log(
-                        log_path, {"dry_run": dry_run, "resultados": resultados}
-                    )
-
-                browser.close()
+                finally:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
 
             siaf_core._guardar_json_log(
                 log_path, {"dry_run": dry_run, "resultados": resultados}
@@ -2394,10 +2454,13 @@ class GestorOppDesktopApp:
         anio: Optional[str],
         desde_web: bool = False,
         incluir_base64: bool = False,
+        siaf_user: str = "",
+        siaf_password: str = "",
     ) -> Dict[str, Any]:
         """
-        Ejecuta descargar_reporte_siaf reutilizando la sesión activa de Chrome/Edge en
-        SIAF Web (vía self.siaf_session), actualizando progreso y logs en la interfaz.
+        Ejecuta descargar_reporte_siaf abriendo una sesión nueva de navegador en SIAF Web
+        (autocompletando credenciales en memoria si están disponibles) y cerrando el navegador
+        automáticamente al concluir.
         """
         tipo_norm = str(tipo or "G").strip().upper()
         anio_eff = str(anio or self.rep_anio_var.get() or datetime.datetime.now().year).strip()
@@ -2410,6 +2473,8 @@ class GestorOppDesktopApp:
                     "Gestor OPP SIAF está procesando otra operación en curso. Espera a que finalice."
                 )
             self.state.busy = True
+            eff_user = str(siaf_user or self.state.siaf_user or "").strip()
+            eff_pwd = str(siaf_password or self.state.siaf_password or "")
 
         self._set_controls_busy(True)
         try:
@@ -2441,7 +2506,13 @@ class GestorOppDesktopApp:
                     selectores=self.selectores,
                 )
 
-            res = self.siaf_session.run_with_page(_task, _login_cb, timeout=300.0)
+            res = self.siaf_session.run_with_page(
+                _task,
+                _login_cb,
+                timeout=300.0,
+                siaf_user=eff_user,
+                siaf_password=eff_pwd,
+            )
             ruta = Path(str(res["ruta_archivo"]))
 
             self._set_reportes_progress(
@@ -2478,6 +2549,8 @@ class GestorOppDesktopApp:
         self,
         tipo: str,
         anio: Optional[str],
+        siaf_user: str = "",
+        siaf_password: str = "",
     ) -> Tuple[int, Dict[str, Any]]:
         """Handler HTTP local para POST /api/siaf/descargar-reporte."""
         with self.state.lock:
@@ -2492,6 +2565,8 @@ class GestorOppDesktopApp:
                 anio=anio,
                 desde_web=True,
                 incluir_base64=True,
+                siaf_user=siaf_user,
+                siaf_password=siaf_password,
             )
             return 200, res
         except Exception as exc:
@@ -2592,6 +2667,9 @@ class GestorOppDesktopApp:
             / f"resultado_reportes_{siaf_core.timestamp_slug()}.json"
         )
         total = len(seleccionados)
+        with self.state.lock:
+            eff_user = self.state.siaf_user
+            eff_pwd = self.state.siaf_password
 
         try:
             self._set_reportes_progress(
@@ -2603,55 +2681,70 @@ class GestorOppDesktopApp:
 
             with siaf_core.sync_playwright() as pw:
                 browser = siaf_core.lanzar_navegador_siaf(pw, headless=False)
-                context = browser.new_context(accept_downloads=True)
-                page = context.new_page()
+                try:
+                    context = browser.new_context(accept_downloads=True)
+                    page = context.new_page()
 
-                page.goto(siaf_core.DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
-                ok_login = self._esperar_login_grafico(
-                    "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana de Chromium "
-                    "y haga clic en Continuar para iniciar la descarga de reportes."
-                )
-                if not ok_login:
-                    self._append_rep_log("Descarga cancelada por el usuario.")
-                    self._set_reportes_progress(0, "Descarga cancelada por el usuario.")
-                    browser.close()
-                    return
-
-                self._set_reportes_progress(8, "Verificando módulo Presupuestal Pliego...")
-                siaf_core.asegurar_modulo_pliego(page, self.selectores)
-
-                for idx, clave in enumerate(seleccionados):
-                    pct_ini = 10 + (idx / total) * 88
-                    self._set_reportes_progress(
-                        pct_ini, f"[{idx + 1}/{total}] Descargando {clave}..."
-                    )
+                    page.goto(siaf_core.DEFAULT_LOGIN_URL, wait_until="domcontentloaded")
+                    prefilled = False
                     try:
-                        res = siaf_core.descargar_reporte_individual(
-                            page, clave, anio, mes, self.selectores
-                        )
-                        resultados.append(res)
-                        self._append_rep_log(f"[OK] {res['nombre']} -> {res['archivo']}")
-                    except Exception as exc:
-                        shot = (
-                            siaf_core.WORK_DIRS["logs"]
-                            / f"error_{siaf_core.sanitize_filename(clave)}_{siaf_core.timestamp_slug()}.png"
+                        prefilled = siaf_core.autocompletar_login_siaf(page, eff_user, eff_pwd)
+                    except Exception:
+                        pass
+                    msg_login = (
+                        "Se autocompletaron su usuario (DNI) y contraseña SIAF.\n\n"
+                        "Ingrese únicamente el código CAPTCHA e inicie sesión en SIAF Web; "
+                        "luego haga clic en Continuar para iniciar la descarga de reportes.\n\n"
+                        "El navegador se cerrará automáticamente al terminar."
+                        if prefilled
+                        else "Inicie sesión en SIAF Web (usuario, clave y captcha) en la ventana del navegador "
+                        "y haga clic en Continuar para iniciar la descarga de reportes.\n\n"
+                        "El navegador se cerrará automáticamente al terminar."
+                    )
+                    ok_login = self._esperar_login_grafico(msg_login)
+                    if not ok_login:
+                        self._append_rep_log("Descarga cancelada por el usuario.")
+                        self._set_reportes_progress(0, "Descarga cancelada por el usuario.")
+                        return
+
+                    self._set_reportes_progress(8, "Verificando módulo Presupuestal Pliego...")
+                    siaf_core.asegurar_modulo_pliego(page, self.selectores)
+
+                    for idx, clave in enumerate(seleccionados):
+                        pct_ini = 10 + (idx / total) * 88
+                        self._set_reportes_progress(
+                            pct_ini, f"[{idx + 1}/{total}] Descargando {clave}..."
                         )
                         try:
-                            page.screenshot(path=str(shot), full_page=True)
-                        except Exception:
-                            pass
-                        self._append_rep_log(f"[ERROR] {clave}: {exc}")
-                        resultados.append(
-                            {
-                                "reporte": clave,
-                                "estado": "ERROR",
-                                "error": str(exc),
-                                "screenshot_error": str(shot),
-                                "descargado_at": datetime.datetime.now().isoformat(),
-                            }
-                        )
-
-                browser.close()
+                            res = siaf_core.descargar_reporte_individual(
+                                page, clave, anio, mes, self.selectores
+                            )
+                            resultados.append(res)
+                            self._append_rep_log(f"[OK] {res['nombre']} -> {res['archivo']}")
+                        except Exception as exc:
+                            shot = (
+                                siaf_core.WORK_DIRS["logs"]
+                                / f"error_{siaf_core.sanitize_filename(clave)}_{siaf_core.timestamp_slug()}.png"
+                            )
+                            try:
+                                page.screenshot(path=str(shot), full_page=True)
+                            except Exception:
+                                pass
+                            self._append_rep_log(f"[ERROR] {clave}: {exc}")
+                            resultados.append(
+                                {
+                                    "reporte": clave,
+                                    "estado": "ERROR",
+                                    "error": str(exc),
+                                    "screenshot_error": str(shot),
+                                    "descargado_at": datetime.datetime.now().isoformat(),
+                                }
+                            )
+                finally:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
 
             siaf_core._guardar_json_log(
                 log_path, {"anio": anio, "mes": mes, "resultados": resultados}
