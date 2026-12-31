@@ -41,7 +41,7 @@ DEFAULT_MANIFEST_URL = (
     "https://github.com/opresupuesto/opresupuesto.github.io/"
     "releases/download/desktop-latest/version.json"
 )
-DEFAULT_APP_VERSION = "2.0.1"
+DEFAULT_APP_VERSION = "2.0.2"
 DEFAULT_CORE_EXE_VERSION = "2.0.0"
 
 ALLOWED_APP_FILES: Tuple[str, ...] = (
@@ -51,7 +51,47 @@ ALLOWED_APP_FILES: Tuple[str, ...] = (
     "selectores_siaf.json",
 )
 
+# Guardar referencia a ssl.SSLContext original ANTES de que truststore.inject_into_ssl() lo reemplace
+_ORIGINAL_SSL_CONTEXT = ssl.SSLContext
 _TRUSTSTORE_INJECTED = False
+
+
+def _resolve_original_ssl_context_cls() -> type:
+    """
+    Devuelve la clase ssl.SSLContext nativa de Python (sin interceptación de truststore),
+    incluso si truststore.inject_into_ssl() ya había sido invocado antes de importar este módulo.
+    """
+    try:
+        import truststore  # type: ignore[import-not-found]
+
+        orig = getattr(getattr(truststore, "_api", None), "_original_SSLContext", None)
+        if orig is not None:
+            return orig
+    except Exception:
+        pass
+    return _ORIGINAL_SSL_CONTEXT
+
+
+def _get_unverified_ssl_context() -> ssl.SSLContext:
+    """
+    Crea un contexto TLS no verificado usando la clase original ssl.SSLContext
+    (evitando que truststore.SSLContext vuelva a fallar contra Windows Schannel en
+    proxies corporativos). Usa directamente el descriptor de la superclase C
+    (_ssl._SSLContext) para evitar el AttributeError de super(SSLContext, SSLContext)
+    cuando truststore reemplazó ssl.SSLContext.
+    """
+    raw_cls = _resolve_original_ssl_context_cls()
+    ctx = raw_cls(ssl.PROTOCOL_TLS_CLIENT)
+    base_cls = super(raw_cls, raw_cls)
+    try:
+        base_cls.check_hostname.__set__(ctx, False)
+    except Exception:
+        ctx.check_hostname = False
+    try:
+        base_cls.verify_mode.__set__(ctx, ssl.CERT_NONE)
+    except Exception:
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
 def inject_truststore_safe() -> bool:
@@ -225,14 +265,70 @@ def read_instance_token(install_dir: Path) -> str:
         return ""
 
 
+def _read_app_version_from_file(path: Path) -> str:
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            ver = str(data.get("app_version") or "").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_installed_app_version(
+    install_dir: Path,
+    cfg: Optional[Dict[str, Any]] = None,
+    sync_config: bool = False,
+) -> str:
+    """
+    Resuelve la versión real de la aplicación priorizando <install_dir>/app/version.json.
+    Si existe allí una versión válida y difiere de config.json ('app_version' o
+    'installed_app_version'), actualiza el diccionario y opcionalmente persiste config.json.
+    """
+    install_path = Path(install_dir)
+    app_ver_file = install_path / "app" / VERSION_FILENAME
+    file_ver = _read_app_version_from_file(app_ver_file)
+    if not file_ver:
+        file_ver = _read_app_version_from_file(install_path / VERSION_FILENAME)
+    if not file_ver:
+        file_ver = _read_app_version_from_file(Path(__file__).resolve().parent / VERSION_FILENAME)
+
+    cfg_ver = ""
+    if isinstance(cfg, dict):
+        cfg_ver = str(cfg.get("installed_app_version") or cfg.get("app_version") or "").strip()
+
+    resolved = file_ver or cfg_ver or DEFAULT_APP_VERSION
+
+    if file_ver and isinstance(cfg, dict):
+        cur_inst = str(cfg.get("installed_app_version") or "").strip()
+        cur_app = str(cfg.get("app_version") or "").strip()
+        if cur_inst != file_ver or cur_app != file_ver:
+            cfg["installed_app_version"] = file_ver
+            cfg["app_version"] = file_ver
+            if sync_config and (install_path / CONFIG_FILENAME).exists():
+                try:
+                    save_config(install_path, cfg)
+                except Exception:
+                    pass
+
+    return resolved
+
+
 def read_config(install_dir: Path) -> Dict[str, Any]:
     """
     Lee <install_dir>/config.json aplicando valores por defecto seguros para cualquier
-    campo faltante.
+    campo faltante y sincronizando app_version / installed_app_version desde
+    <install_dir>/app/version.json si difiere.
     """
     install_path = Path(install_dir)
-    bundled = read_bundled_version_metadata([install_path, install_path / "app"])
+    bundled = read_bundled_version_metadata([install_path / "app", install_path])
+    app_ver_from_app_dir = _read_app_version_from_file(install_path / "app" / VERSION_FILENAME)
     env_core = str(os.environ.get("GESTOR_OPP_CORE_VERSION") or "").strip()
+    default_app_ver = app_ver_from_app_dir or str(bundled.get("app_version") or DEFAULT_APP_VERSION).strip()
 
     defaults: Dict[str, Any] = {
         "install_dir": str(install_path),
@@ -240,7 +336,8 @@ def read_config(install_dir: Path) -> Dict[str, Any]:
         "update_manifest_url": str(
             bundled.get("update_manifest_url_default") or DEFAULT_MANIFEST_URL
         ).strip(),
-        "installed_app_version": str(bundled.get("app_version") or DEFAULT_APP_VERSION).strip(),
+        "installed_app_version": default_app_ver,
+        "app_version": default_app_ver,
         "core_exe_version": env_core
         or str(bundled.get("core_exe_version") or DEFAULT_CORE_EXE_VERSION).strip(),
         "auto_check_updates": True,
@@ -260,6 +357,25 @@ def read_config(install_dir: Path) -> Dict[str, Any]:
                 merged["auto_check_updates"] = bool(merged.get("auto_check_updates", True))
                 if env_core and parse_semver(env_core) > parse_semver(merged.get("core_exe_version")):
                     merged["core_exe_version"] = env_core
+                # Priorizar <install_dir>/app/version.json y sincronizar config.json si difiere
+                if app_ver_from_app_dir:
+                    prev_inst = str(merged.get("installed_app_version") or "").strip()
+                    prev_app = str(merged.get("app_version") or "").strip()
+                    if prev_inst != app_ver_from_app_dir or prev_app != app_ver_from_app_dir:
+                        merged["installed_app_version"] = app_ver_from_app_dir
+                        merged["app_version"] = app_ver_from_app_dir
+                        try:
+                            save_config(install_path, merged)
+                        except Exception:
+                            pass
+                else:
+                    eff = str(
+                        merged.get("installed_app_version")
+                        or merged.get("app_version")
+                        or default_app_ver
+                    ).strip()
+                    merged["installed_app_version"] = eff
+                    merged["app_version"] = eff
                 return merged
         except Exception:
             pass
@@ -279,9 +395,13 @@ def save_config(install_dir: Path, cfg: Dict[str, Any]) -> Path:
     clean_cfg["update_manifest_url"] = str(
         clean_cfg.get("update_manifest_url") or DEFAULT_MANIFEST_URL
     ).strip()
-    clean_cfg["installed_app_version"] = str(
-        clean_cfg.get("installed_app_version") or DEFAULT_APP_VERSION
+    eff_app_ver = str(
+        clean_cfg.get("installed_app_version")
+        or clean_cfg.get("app_version")
+        or DEFAULT_APP_VERSION
     ).strip()
+    clean_cfg["installed_app_version"] = eff_app_ver
+    clean_cfg["app_version"] = eff_app_ver
     clean_cfg["core_exe_version"] = str(
         clean_cfg.get("core_exe_version") or DEFAULT_CORE_EXE_VERSION
     ).strip()
@@ -416,10 +536,13 @@ def _download_via_windows_curl(
     url: str,
     dest_path: Path,
     timeout: float = 30.0,
+    insecure: bool = False,
 ) -> Path:
     """
-    Descarga usando curl.exe nativo de Windows (Schannel + almacén de certificados de Windows)
-    con --ssl-no-revoke para evitar rechazos de revocación CRL/OCSP detrás de proxies corporativos.
+    Descarga usando curl.exe nativo de Windows (Schannel + almacén de certificados de Windows).
+    - Modo estándar (insecure=False): usa -fSL --ssl-no-revoke contra el almacén raíz de Windows.
+    - Modo respaldo controlado (insecure=True): usa -fsSLk únicamente tras fallo de certificado
+      de proxy corporativo (siempre seguido de verificación SHA-256 estricta).
     """
     curl_bin = shutil.which("curl.exe") if sys.platform == "win32" else None
     if not curl_bin:
@@ -428,20 +551,35 @@ def _download_via_windows_curl(
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     max_time = str(max(5, int(round(timeout))))
-    cmd = [
-        curl_bin,
-        "-fSL",
-        "--ssl-no-revoke",
-        "--max-time",
-        max_time,
-        "-A",
-        _USER_AGENT,
-        "-H",
-        "Cache-Control: no-cache",
-        "-o",
-        str(dest_path),
-        url,
-    ]
+    if insecure:
+        cmd = [
+            curl_bin,
+            "-fsSLk",
+            "--max-time",
+            max_time,
+            "-A",
+            _USER_AGENT,
+            "-H",
+            "Cache-Control: no-cache",
+            "-o",
+            str(dest_path),
+            url,
+        ]
+    else:
+        cmd = [
+            curl_bin,
+            "-fSL",
+            "--ssl-no-revoke",
+            "--max-time",
+            max_time,
+            "-A",
+            _USER_AGENT,
+            "-H",
+            "Cache-Control: no-cache",
+            "-o",
+            str(dest_path),
+            url,
+        ]
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -614,14 +752,29 @@ def _download_url_bytes(url: str, timeout: float = 10.0) -> bytes:
             "usando respaldo controlado de descarga (integridad protegida por SHA-256)."
         )
         try:
-            unverified_ctx = ssl._create_unverified_context()
+            unverified_ctx = _get_unverified_ssl_context()
             return _download_via_urllib(url, dest_path=None, timeout=timeout, ssl_context=unverified_ctx)
         except Exception as exc:
             errors.append(("urllib-fallback-ssl", exc))
+
+        if sys.platform == "win32":
+            tmp_curl_k: Optional[Path] = None
             try:
-                return _download_via_requests(url, dest_path=None, timeout=timeout, verify=False)
-            except Exception as exc_req:
-                errors.append(("requests-fallback-ssl", exc_req))
+                fd, tmp_name = tempfile.mkstemp(prefix="opp_dl_curlk_", suffix=".bin")
+                os.close(fd)
+                tmp_curl_k = Path(tmp_name)
+                _download_via_windows_curl(url, tmp_curl_k, timeout=timeout, insecure=True)
+                return tmp_curl_k.read_bytes()
+            except Exception as exc_curlk:
+                errors.append(("curl.exe -fsSLk", exc_curlk))
+            finally:
+                if tmp_curl_k is not None:
+                    tmp_curl_k.unlink(missing_ok=True)
+
+        try:
+            return _download_via_requests(url, dest_path=None, timeout=timeout, verify=False)
+        except Exception as exc_req:
+            errors.append(("requests-fallback-ssl", exc_req))
 
     # Re-lanzar el error principal para trazabilidad clara
     raise errors[0][1]
@@ -639,7 +792,7 @@ def _download_url_to_file(
       1) truststore + urllib
       2) curl.exe --ssl-no-revoke (Windows Schannel)
       3) PowerShell Invoke-WebRequest (Windows Root CA)
-      4) Respaldo controlado (requests / urllib)
+      4) Respaldo controlado (SSLContext original / curl.exe -fsSLk / requests)
     La integridad del paquete SIEMPRE se valida posteriormente mediante SHA-256 estricto.
     """
     inject_truststore_safe()
@@ -701,7 +854,7 @@ def _download_url_to_file(
             "usando respaldo controlado (el paquete se validará estrictamente por SHA-256)."
         )
         try:
-            unverified_ctx = ssl._create_unverified_context()
+            unverified_ctx = _get_unverified_ssl_context()
             _download_via_urllib(
                 url,
                 dest_path=dest_path,
@@ -713,13 +866,27 @@ def _download_url_to_file(
             return dest_path
         except Exception as exc:
             errors.append(("urllib-fallback-ssl", exc))
+
+        if sys.platform == "win32":
             try:
-                _download_via_requests(
-                    url, dest_path=dest_path, timeout=timeout, progress_cb=progress_cb, label=label, verify=False
-                )
+                _download_via_windows_curl(url, dest_path, timeout=timeout, insecure=True)
+                if progress_cb is not None:
+                    size = dest_path.stat().st_size if dest_path.exists() else 0
+                    try:
+                        progress_cb(size, size, label)
+                    except Exception:
+                        pass
                 return dest_path
-            except Exception as exc_req:
-                errors.append(("requests-fallback-ssl", exc_req))
+            except Exception as exc_curlk:
+                errors.append(("curl.exe -fsSLk", exc_curlk))
+
+        try:
+            _download_via_requests(
+                url, dest_path=dest_path, timeout=timeout, progress_cb=progress_cb, label=label, verify=False
+            )
+            return dest_path
+        except Exception as exc_req:
+            errors.append(("requests-fallback-ssl", exc_req))
 
     raise errors[0][1]
 
@@ -992,7 +1159,29 @@ def apply_hot_update(
 
         cfg = read_config(install_path)
         prev_version = str(cfg.get("installed_app_version") or DEFAULT_APP_VERSION)
+        app_version_path = app_dir / VERSION_FILENAME
+        try:
+            ver_payload = {
+                "app_version": new_version,
+                "core_exe_version": str(
+                    manifest.get("core_exe_version")
+                    or cfg.get("core_exe_version")
+                    or DEFAULT_CORE_EXE_VERSION
+                ).strip(),
+                "released_at": str(manifest.get("released_at") or datetime.datetime.now().isoformat()),
+                "notes": str(manifest.get("notes") or "").strip(),
+                "update_manifest_url_default": str(
+                    cfg.get("update_manifest_url") or DEFAULT_MANIFEST_URL
+                ).strip(),
+            }
+            app_version_path.write_text(
+                json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
         cfg["installed_app_version"] = new_version
+        cfg["app_version"] = new_version
         save_config(install_path, cfg)
 
         return {

@@ -414,6 +414,9 @@ class BridgeState:
         self.config: Dict[str, Any] = (
             dict(config) if config is not None else updater.read_config(self.install_dir)
         )
+        resolved_app_ver = updater.resolve_installed_app_version(
+            self.install_dir, self.config, sync_config=True
+        )
         self.instance_token: str = (
             instance_token or updater.ensure_instance_token(self.install_dir)
         )
@@ -421,15 +424,11 @@ class BridgeState:
             "ok": False,
             "update_available": False,
             "mode": "none",
-            "current_app_version": str(
-                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
-            ),
+            "current_app_version": resolved_app_ver,
             "current_core_version": str(
                 self.config.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION
             ),
-            "latest_app_version": str(
-                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
-            ),
+            "latest_app_version": resolved_app_ver,
             "latest_core_version": str(
                 self.config.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION
             ),
@@ -464,7 +463,9 @@ class BridgeState:
         with self.lock:
             cfg = self.config
             upd = self.update_status
-            app_ver = str(cfg.get("installed_app_version") or updater.DEFAULT_APP_VERSION)
+            app_ver = updater.resolve_installed_app_version(
+                self.install_dir, cfg, sync_config=True
+            )
             core_ver = str(cfg.get("core_exe_version") or updater.DEFAULT_CORE_EXE_VERSION)
             return {
                 "ok": True,
@@ -887,8 +888,8 @@ class GestorOppDesktopApp:
             self.root.after(3000, self._schedule_background_update_check)
 
         if self._just_updated:
-            ver_actual = str(
-                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            ver_actual = updater.resolve_installed_app_version(
+                self.install_dir, self.config, sync_config=True
             )
             self._append_log(
                 f"[OK] Instalación de Gestor OPP SIAF actualizada correctamente a v{ver_actual}."
@@ -983,7 +984,9 @@ class GestorOppDesktopApp:
         )
         self.bridge_status_lbl.pack(side=tk.RIGHT)
 
-        app_ver = str(self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION)
+        app_ver = updater.resolve_installed_app_version(
+            self.install_dir, self.config, sync_config=True
+        )
         self.version_badge_var = tk.StringVar(value=f"v{app_ver}")
         self.version_badge_lbl = tk.Label(
             right_box,
@@ -2909,8 +2912,8 @@ class GestorOppDesktopApp:
 
     def _refresh_update_button_ui(self, status: Dict[str, Any]) -> None:
         def _apply() -> None:
-            app_ver = str(
-                self.config.get("installed_app_version") or updater.DEFAULT_APP_VERSION
+            app_ver = updater.resolve_installed_app_version(
+                self.install_dir, self.config, sync_config=True
             )
             self.version_badge_var.set(f"v{app_ver}")
             if status.get("update_available"):

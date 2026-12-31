@@ -512,11 +512,38 @@ def esperar_ajax_y_grid(
     grid_selector: Optional[str] = None,
     timeout_ms: int = 12000,
 ) -> None:
-    """Espera a que terminen llamadas Ajax jQuery y desaparezca el overlay de carga de jqGrid."""
+    """Espera a que terminen llamadas Ajax jQuery y desaparezcan spinners/overlays de carga SIAF."""
     page.wait_for_timeout(250)
     try:
         page.wait_for_function(
             "() => (typeof window.jQuery === 'undefined') || (window.jQuery.active === 0)",
+            timeout=timeout_ms,
+        )
+    except Exception:
+        pass
+
+    # Esperar a que desaparezcan overlays de bloqueo / spinners de carga SIAF (blockUI, loading, jqGrid load)
+    try:
+        page.wait_for_function(
+            """(gridSel) => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const spinners = document.querySelectorAll('.blockUI, .blockOverlay, .blockMsg, #loading, .loading, .ui-jqgrid-loading');
+                for (const el of spinners) {
+                    if (isVis(el)) return false;
+                }
+                if (gridSel && gridSel.startsWith('#')) {
+                    const loadEl = document.getElementById('load_' + gridSel.slice(1));
+                    if (loadEl && isVis(loadEl)) return false;
+                }
+                return true;
+            }""",
+            grid_selector or "",
             timeout=timeout_ms,
         )
     except Exception:
@@ -3313,13 +3340,13 @@ def ejecutar_etapa2_nota_modificacion(
     if alerta_post_save and _es_alerta_error_etapa2(alerta_post_save):
         _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Al Grabar", alerta_post_save)
 
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=45000, obligatorio=True, selectores=selectores)
     page.wait_for_timeout(300)
     alerta_post_ok = _inspeccionar_dialogo_alerta_etapa2(page)
     if alerta_post_ok and _es_alerta_error_etapa2(alerta_post_ok):
         _fallar_por_error_siaf_etapa2(page, req_code, "Etapa 2 Confirmación Grabar", alerta_post_ok)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=6000, obligatorio=False, selectores=selectores)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=45000, obligatorio=False, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     # Ubicar nota recién creada en estado PENDIENTE y capturar N° Nota ANTES del check de Verificación
     print("  [Etapa 2] Buscando nota recién creada en #gridNotaModificatoria (PENDIENTE)...")
@@ -3327,7 +3354,7 @@ def ejecutar_etapa2_nota_modificacion(
     seleccionar_combo_siaf(page, cfg["tipo_filtro"], tipo_mod, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["estado_filtro"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
     page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     fila_nota = _ubicar_nota_reciente_en_grid(page, cfg["grid_notas"], justificacion, estado_esperado="PENDIENTE")
     if fila_nota is None:
@@ -3404,16 +3431,16 @@ def ejecutar_etapa2_nota_modificacion(
         palabras_clave=["verif", "confirm", "visto", "check", "aceptar", "ok", "enviar", "aprob"],
         etiqueta_debug=f"Etapa 2 — Verificar Nota {nro_nota}",
     )
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=45000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=60000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     # Confirmar paso a VERIFICADO (PENDIENTE)
     seleccionar_combo_siaf(page, cfg["estado_filtro"], "V", candidatos_extra=["VERIFICADO", "TODOS", ""], obligatorio=False)
     if page.locator(cfg["sec_nota_filtro"]).count() > 0:
         page.locator(cfg["sec_nota_filtro"]).first.fill(nro_nota)
     page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     fila_verif = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota)
     if fila_verif is None:
@@ -3568,26 +3595,71 @@ def ejecutar_etapa3_aprobacion(
         return {"dry_run": True, "aprobada": False}
 
     page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
 
-    # Verificar transición a APROBADO
+    demora_dialogo_err: Optional[Exception] = None
+    try:
+        confirmar_dialogo_visible(page, "Aceptar", timeout_ms=60000, obligatorio=True, selectores=selectores)
+        confirmar_dialogo_visible(page, "Aceptar", timeout_ms=60000, obligatorio=True, selectores=selectores)
+        esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
+    except Exception as exc_dlg:
+        demora_dialogo_err = exc_dlg
+        print(
+            f"  [AVISO][Etapa 3] Demora del servidor SIAF tras #btnGrabar para Nota N° {nro_nota_siaf} "
+            f"({exc_dlg}). Esperando fin de petición AJAX y verificando estado real en {cfg['grid_notas']}..."
+        )
+        try:
+            page.wait_for_function(
+                "() => (typeof window.jQuery === 'undefined') || (window.jQuery.active === 0)",
+                timeout=30000,
+            )
+        except Exception:
+            pass
+        esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
+        # Aceptar cualquier diálogo Aceptar tardío que haya aparecido mientras SIAF respondía
+        for _ in range(3):
+            if not confirmar_dialogo_visible(page, "Aceptar", timeout_ms=4000, obligatorio=False, selectores=selectores):
+                break
+        # Cerrar cualquier modal abierto residual antes de consultar la grilla principal
+        try:
+            cerrar_modales_jquery_visibles(page)
+        except Exception:
+            pass
+        esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
+
+    # Verificar transición a APROBADO (también sirve como recuperación automática si hubo demora en diálogos)
+    if page.locator(cfg["txt_nota"]).count() > 0:
+        try:
+            page.locator(cfg["txt_nota"]).first.fill(nro_nota_siaf)
+        except Exception:
+            pass
     seleccionar_combo_siaf(page, cfg["estado"], "A", candidatos_extra=["APROBADO", "TODOS", ""], obligatorio=False)
-    page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    page.locator(cfg["btn_buscar"]).first.click(timeout=15000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     fila_aprob = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota_siaf)
     if fila_aprob is None and nro_nota_siaf.isdigit():
         fila_aprob = buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=str(int(nro_nota_siaf)))
-    aprob_txt = fila_aprob.inner_text(timeout=1500) if fila_aprob is not None else ""
+    aprob_txt = fila_aprob.inner_text(timeout=2000) if fila_aprob is not None else ""
     if "APROBADO" not in aprob_txt.upper():
+        detalle_demora = f" | Error previo de diálogo: {demora_dialogo_err}" if demora_dialogo_err else ""
         raise RuntimeError(
-            f"[Etapa 3] La Nota N° {nro_nota_siaf} no confirmó transición a APROBADO (fila='{aprob_txt}')."
+            f"[Etapa 3] La Nota N° {nro_nota_siaf} no confirmó transición a APROBADO "
+            f"(fila='{aprob_txt}'){detalle_demora}."
         )
 
-    print(f"  [OK][Etapa 3] Nota N° {nro_nota_siaf} aprobada correctamente (APROBADO).")
-    return {"dry_run": False, "aprobada": True, "tipo_doc": tipo_doc_cod, "nro_doc": nro_doc}
+    if demora_dialogo_err is not None:
+        print(
+            f"  [OK][Etapa 3] Nota N° {nro_nota_siaf} confirmada APROBADO tras demora del servidor SIAF."
+        )
+    else:
+        print(f"  [OK][Etapa 3] Nota N° {nro_nota_siaf} aprobada correctamente (APROBADO).")
+    return {
+        "dry_run": False,
+        "aprobada": True,
+        "tipo_doc": tipo_doc_cod,
+        "nro_doc": nro_doc,
+        "recuperada_tras_demora": demora_dialogo_err is not None,
+    }
 
 
 # ============================================================================
@@ -4208,18 +4280,18 @@ def ejecutar_etapa4_priorizacion_pca(
     page.locator(cfg["modal_btn_grabar"]).first.click(timeout=10000)
     page.wait_for_timeout(350)
     _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Al Guardar", solo_error_explicito=True)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=45000, obligatorio=True, selectores=selectores)
     page.wait_for_timeout(350)
     _verificar_alerta_error_siaf_etapa4(page, contexto="Etapa 4 — Confirmación Guardar", solo_error_explicito=True)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=60000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     # Paso obligatorio de Aprobación PCA en #gridNotasPriorizacion
     print("  [Etapa 4] Buscando nota de Priorización PCA (PENDIENTE) en #gridNotasPriorizacion para Aprobar...")
     seleccionar_combo_siaf(page, cfg["mes"], mes, obligatorio=False)
     seleccionar_combo_siaf(page, cfg["estado"], "P", candidatos_extra=["PENDIENTE"], obligatorio=False)
     page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     fila_pca_pend = _ubicar_nota_reciente_en_grid(page, cfg["grid_notas"], "", estado_esperado="PENDIENTE")
     if fila_pca_pend is None:
@@ -4235,16 +4307,16 @@ def ejecutar_etapa4_priorizacion_pca(
         palabras_clave=["aprob", "confirm", "verif", "check", "ok", "visto"],
         etiqueta_debug=f"Etapa 4 — Aprobar Priorización PCA {nro_nota_pca}",
     )
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=10000, obligatorio=True, selectores=selectores)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=45000, obligatorio=True, selectores=selectores)
+    confirmar_dialogo_visible(page, "Aceptar", timeout_ms=60000, obligatorio=True, selectores=selectores)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     # Confirmar estado APROBADO
     seleccionar_combo_siaf(page, cfg["estado"], "A", candidatos_extra=["APROBADO", "TODOS", ""], obligatorio=False)
     if nro_nota_pca and page.locator(cfg["sec_nota"]).count() > 0:
         page.locator(cfg["sec_nota"]).first.fill(nro_nota_pca)
     page.locator(cfg["btn_buscar"]).first.click(timeout=10000)
-    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=15000)
+    esperar_ajax_y_grid(page, cfg["grid_notas"], timeout_ms=30000)
 
     fila_pca_aprob = (
         buscar_fila_jqgrid(page, cfg["grid_notas"], texto_requerido=nro_nota_pca)

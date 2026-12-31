@@ -1,7 +1,7 @@
 {
-  "app_version": "2.0.1",
+  "app_version": "2.0.2",
   "core_exe_version": "2.0.0",
-  "released_at": "2026-12-30T00:00:00Z",
-  "notes": "Compatibilidad reforzada con proxies SSL institucionales en Windows (truststore, curl.exe --ssl-no-revoke, PowerShell y respaldo controlado con verificación SHA-256 estricta), mejoras en Etapa 2/Etapa 4 y sincronización de ReporteGasto.xls.",
+  "released_at": "2026-12-31T00:00:00Z",
+  "notes": "Tolerancia reforzada a lentitud del servidor SIAF con recuperación automática en Etapa 3, respaldo SSL sin interceptación de truststore (con verificación SHA-256 estricta) y sincronización real de versión en barra superior y /api/health.",
   "update_manifest_url_default": "https://github.com/opresupuesto/opresupuesto.github.io/releases/download/desktop-latest/version.json"
 }

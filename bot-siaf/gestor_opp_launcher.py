@@ -120,6 +120,13 @@ def _extract_bundled_app(install_dir: Path, backup_existing: bool = True) -> Non
         if src.exists():
             shutil.copy2(str(src), str(app_dir / fname))
 
+    ver_src = bundled / updater.VERSION_FILENAME
+    if ver_src.exists():
+        try:
+            shutil.copy2(str(ver_src), str(app_dir / updater.VERSION_FILENAME))
+        except OSError:
+            pass
+
     ico_src = bundled / "opp_icon.ico"
     if ico_src.exists():
         try:
